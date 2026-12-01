@@ -22,11 +22,15 @@ class Settings(BaseSettings):
     app_debug: bool = Field(default=True)
     app_log_level: Literal["DEBUG", "INFO", "WARNING", "ERROR", "CRITICAL"] = Field(default="INFO")
 
-    # Future-phase integrations (optional in Phase 1; never required for bootstrap)
+    # Future-phase integrations (optional at import time; validated when used)
     google_api_key: SecretStr | None = Field(default=None)
     cloudflare_api_token: SecretStr | None = Field(default=None)
     cloudflare_account_id: str | None = Field(default=None)
+
+    # Database
     database_url: SecretStr | None = Field(default=None)
+
+    # S3-compatible storage
     s3_endpoint_url: str | None = Field(default=None)
     s3_access_key_id: SecretStr | None = Field(default=None)
     s3_secret_access_key: SecretStr | None = Field(default=None)

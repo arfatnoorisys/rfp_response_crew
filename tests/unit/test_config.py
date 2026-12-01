@@ -16,6 +16,20 @@ def test_default_settings_load_without_credentials(default_settings: Settings) -
     assert default_settings.database_url is None
 
 
+def test_phase2_database_and_storage_env_overrides(
+    isolated_env: None,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Phase 2 database and storage settings parse cleanly."""
+    monkeypatch.setenv("DATABASE_URL", "postgresql://user:pass@host/db")
+    monkeypatch.setenv("S3_BUCKET_NAME", "rfp-bucket")
+
+    settings = Settings(_env_file=None)
+
+    assert settings.database_url is not None
+    assert settings.s3_bucket_name == "rfp-bucket"
+
+
 def test_environment_overrides_work(
     isolated_env: None,
     monkeypatch: pytest.MonkeyPatch,

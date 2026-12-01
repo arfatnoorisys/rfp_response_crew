@@ -4,10 +4,10 @@ Multi-agent AI system for **Noorisys** that transforms government, banking, and 
 
 ## Current Implementation Status
 
-**Phase 1 — Project Foundation (Active)**
+**Phase 2 — Database & File Storage (Active)**
 
-- Implemented: `src/` modular-monolith layout, Python 3.12 + `uv` environment, typed Pydantic Settings (`python-dotenv`), minimal Streamlit bootstrap, `pytest` suite, Ruff config, GitHub Actions CI, and engineering documentation.
-- Not yet implemented: Six AI agents, LangGraph orchestration, Gemini/Cloudflare integrations, Neon/pgvector database, S3 storage, Langfuse tracing, PDF extraction, and `.docx` export (Phases 2–13).
+- Implemented: `src/` modular-monolith layout, Python 3.12 + `uv` environment, typed Pydantic Settings (`python-dotenv`), minimal Streamlit bootstrap, Neon PostgreSQL + `pgvector` + SQLAlchemy 2.x models (`runs`, `run_steps`, `requirements`, `drafts`, `approvals`, `library_documents`, `library_chunks`), Alembic migrations, `langgraph-checkpoint-postgres` persistence, `boto3` S3-compatible storage client, `pytest` unit & integration suite, Ruff config, and GitHub Actions CI.
+- Not yet implemented: Six AI agents, LangGraph workflow graph, Gemini/Cloudflare integrations, Langfuse tracing, PDF extraction, and `.docx` export (Phases 3–13).
 
 ## Technology Stack
 
@@ -76,6 +76,19 @@ Then open the local URL printed by Streamlit (typically `http://localhost:8501`)
 
 ```bash
 uv run pytest
+```
+
+Integration tests under `tests/integration/` automatically skip if `DATABASE_URL` or `S3_BUCKET_NAME` is not configured.
+
+## Database & Storage Setup (Phase 2)
+
+See [docs/DATABASE.md](docs/DATABASE.md) and [docs/STORAGE.md](docs/STORAGE.md) for full details.
+
+```bash
+# Apply Alembic database migrations (requires DATABASE_URL)
+uv run alembic upgrade head
+uv run alembic current
+uv run alembic history
 ```
 
 ## Running Ruff
