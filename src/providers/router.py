@@ -1,0 +1,311 @@
+"""Central provider/model routing, bounded retries, optional fallback, and cost tracking."""
+
+from __future__ import annotations
+
+import time
+from collections.abc import Callable, Mapping
+from decimal import Decimal
+from typing import Literal
+from uuid import UUID, uuid4
+
+from pydantic import BaseModel
+from sqlalchemy.orm import Session
+
+from src.config import Settings
+from src.database.models.run_step import RunStep
+from src.providers.base import (
+    BudgetExceededError,
+    LLMProvider,
+    LLMRequest,
+    LLMResponse,
+    ProviderError,
+    ProviderName,
+    TokenUsage,
+)
+from src.providers.cloudflare import CloudflareProvider
+from src.providers.cost_tracker import (
+    DEFAULT_MODEL_PRICING,
+    DEFAULT_RUN_BUDGET_USD,
+    ModelPricing,
+    calculate_cost_usd,
+    check_run_budget,
+    get_completed_step,
+    record_step_cost,
+)
+from src.providers.gemini import GeminiProvider
+
+AgentName = Literal[
+    "supervisor",
+    "requirements_analyst",
+    "researcher",
+    "estimator",
+    "writer",
+    "compliance_reviewer",
+]
+
+
+class AgentRoute(BaseModel):
+    """Provider and model assignment for a single agent."""
+
+    provider: ProviderName | None = None
+    model: str | None = None
+    fallback_provider: ProviderName | None = None
+    fallback_model: str | None = None
+
+
+# Initial Phase 3 provider assignments. Supervisor is deterministic Python (no LLM).
+DEFAULT_AGENT_ROUTES: dict[str, AgentRoute] = {
+    "supervisor": AgentRoute(provider=None, model=None),
+    "requirements_analyst": AgentRoute(provider="gemini", model="gemini-2.5-flash"),
+    "researcher": AgentRoute(provider="gemini", model="gemini-2.5-flash"),
+    "estimator": AgentRoute(provider="gemini", model="gemini-2.5-flash"),
+    "writer": AgentRoute(provider="gemini", model="gemini-2.5-flash"),
+    "compliance_reviewer": AgentRoute(provider="gemini", model="gemini-2.5-flash"),
+}
+
+
+class ProviderRouter:
+    """Central router for agent-to-provider selection, retries, fallback, and cost recording."""
+
+    def __init__(
+        self,
+        *,
+        providers: Mapping[ProviderName, LLMProvider],
+        routes: Mapping[str, AgentRoute] | None = None,
+        pricing: Mapping[tuple[str, str], ModelPricing] | None = None,
+        max_retries: int = 2,
+        retry_backoff_seconds: float = 0.5,
+        enable_fallback: bool = False,
+        budget_usd: Decimal = DEFAULT_RUN_BUDGET_USD,
+        sleep_fn: Callable[[float], None] = time.sleep,
+    ) -> None:
+        self._providers = dict(providers)
+        self._routes = dict(DEFAULT_AGENT_ROUTES)
+        if routes:
+            self._routes.update(routes)
+        self._pricing = pricing if pricing is not None else DEFAULT_MODEL_PRICING
+        self._max_retries = max(0, max_retries)
+        self._retry_backoff_seconds = max(0.0, retry_backoff_seconds)
+        self._enable_fallback = enable_fallback
+        self._budget_usd = budget_usd
+        self._sleep_fn = sleep_fn
+
+    @classmethod
+    def from_settings(
+        cls,
+        settings: Settings,
+        *,
+        routes: Mapping[str, AgentRoute] | None = None,
+        enable_fallback: bool = False,
+        max_retries: int = 2,
+        budget_usd: Decimal = DEFAULT_RUN_BUDGET_USD,
+    ) -> ProviderRouter:
+        """Build a ProviderRouter from typed application Settings."""
+        gemini_key = settings.google_api_key.get_secret_value() if settings.google_api_key else None
+        cf_token = (
+            settings.cloudflare_api_token.get_secret_value()
+            if settings.cloudflare_api_token
+            else None
+        )
+        return cls(
+            providers={
+                "gemini": GeminiProvider(api_key=gemini_key),
+                "cloudflare": CloudflareProvider(
+                    api_token=cf_token,
+                    account_id=settings.cloudflare_account_id,
+                ),
+            },
+            routes=routes,
+            enable_fallback=enable_fallback,
+            max_retries=max_retries,
+            budget_usd=budget_usd,
+        )
+
+    def get_route(self, agent: str) -> AgentRoute:
+        """Return the configured route for an agent, validating that an LLM is assigned."""
+        if agent not in self._routes:
+            raise ValueError(f"Unknown agent '{agent}'.")
+        route = self._routes[agent]
+        if route.provider is None:
+            raise ValueError(f"Agent '{agent}' uses deterministic Python logic and has no LLM.")
+        return route
+
+    def invoke(
+        self,
+        agent: str,
+        request: LLMRequest,
+        *,
+        run_id: UUID | None = None,
+        step_name: str | None = None,
+        idempotency_key: str | None = None,
+        session: Session | None = None,
+    ) -> LLMResponse:
+        """Execute an LLM request for an agent with retries, fallback, and cost tracking."""
+        route = self.get_route(agent)
+        assert route.provider is not None
+
+        effective_key = idempotency_key
+        if session is not None and run_id is not None:
+            if effective_key:
+                existing = get_completed_step(session, run_id, effective_key)
+                if existing is not None:
+                    return self._response_from_step(existing, request.response_schema)
+            else:
+                # Always persist cost/failure when tracking a run, even without caller key.
+                effective_key = f"{agent}:{uuid4()}"
+            check_run_budget(session, run_id, budget_usd=self._budget_usd)
+
+        primary_request = request.model_copy(update={"model": request.model or route.model})
+        attempts = 0
+        try:
+            response, attempts = self._execute_with_retries(route.provider, primary_request)
+        except ProviderError as exc:
+            if (
+                exc.retryable
+                and self._enable_fallback
+                and route.fallback_provider is not None
+                and route.fallback_provider in self._providers
+            ):
+                fallback_request = request.model_copy(update={"model": route.fallback_model})
+                try:
+                    response, fb_attempts = self._execute_with_retries(
+                        route.fallback_provider, fallback_request
+                    )
+                    attempts += fb_attempts
+                except ProviderError as fb_exc:
+                    self._record_failure(
+                        session=session,
+                        run_id=run_id,
+                        agent=agent,
+                        step_name=step_name,
+                        idempotency_key=effective_key,
+                        provider=route.fallback_provider,
+                        model=route.fallback_model,
+                        attempts=attempts + 1 + self._max_retries,
+                        error_message=str(fb_exc),
+                    )
+                    raise
+            else:
+                self._record_failure(
+                    session=session,
+                    run_id=run_id,
+                    agent=agent,
+                    step_name=step_name,
+                    idempotency_key=effective_key,
+                    provider=route.provider,
+                    model=primary_request.model,
+                    attempts=attempts or (1 + (self._max_retries if exc.retryable else 0)),
+                    error_message=str(exc),
+                )
+                raise
+
+        if session is not None and run_id is not None and effective_key:
+            cost_usd = calculate_cost_usd(
+                response.provider,
+                response.model,
+                response.usage,
+                pricing=self._pricing,
+            )
+            output_payload: dict[str, object] = {"content": response.content}
+            if response.structured_output is not None:
+                output_payload["structured_output"] = response.structured_output.model_dump(
+                    mode="json"
+                )
+            record_step_cost(
+                session,
+                run_id=run_id,
+                agent_name=agent,
+                step_name=step_name or agent,
+                idempotency_key=effective_key,
+                status="completed",
+                provider=response.provider,
+                model=response.model,
+                usage=response.usage,
+                cost_usd=cost_usd,
+                duration_ms=response.duration_ms,
+                attempt_number=attempts,
+                output_data=output_payload,
+            )
+
+        return response
+
+    def _execute_with_retries(
+        self,
+        provider_name: ProviderName,
+        request: LLMRequest,
+    ) -> tuple[LLMResponse, int]:
+        """Call provider with bounded retries on transient errors only."""
+        provider = self._providers.get(provider_name)
+        if provider is None:
+            raise ValueError(f"Provider '{provider_name}' is not registered.")
+
+        attempts = 0
+        while True:
+            attempts += 1
+            try:
+                return provider.generate(request), attempts
+            except BudgetExceededError:
+                raise
+            except ProviderError as exc:
+                if not exc.retryable or attempts > self._max_retries:
+                    raise
+                if self._retry_backoff_seconds > 0:
+                    self._sleep_fn(self._retry_backoff_seconds * attempts)
+
+    @staticmethod
+    def _record_failure(
+        *,
+        session: Session | None,
+        run_id: UUID | None,
+        agent: str,
+        step_name: str | None,
+        idempotency_key: str | None,
+        provider: str,
+        model: str | None,
+        attempts: int,
+        error_message: str,
+    ) -> None:
+        if session is None or run_id is None or not idempotency_key:
+            return
+        record_step_cost(
+            session,
+            run_id=run_id,
+            agent_name=agent,
+            step_name=step_name or agent,
+            idempotency_key=idempotency_key,
+            status="failed",
+            provider=provider,
+            model=model,
+            cost_usd=Decimal("0"),
+            attempt_number=max(1, attempts),
+            error_message=error_message,
+        )
+
+    @staticmethod
+    def _response_from_step(
+        step: RunStep,
+        response_schema: type[BaseModel] | None,
+    ) -> LLMResponse:
+        output_data = step.output_data or {}
+        content = str(output_data.get("content", ""))
+        structured = None
+        if response_schema is not None and "structured_output" in output_data:
+            structured = response_schema.model_validate(output_data["structured_output"])
+        provider_val: ProviderName = (
+            step.model_provider if step.model_provider in ("gemini", "cloudflare") else "gemini"
+        )
+        model_val = step.model_name or ""
+        duration_ms = 0
+        if step.started_at is not None and step.completed_at is not None:
+            duration_ms = max(0, int((step.completed_at - step.started_at).total_seconds() * 1000))
+        return LLMResponse(
+            provider=provider_val,
+            model=model_val,
+            content=content,
+            structured_output=structured,
+            usage=TokenUsage(
+                input_tokens=step.input_tokens,
+                output_tokens=step.output_tokens,
+            ),
+            duration_ms=duration_ms,
+        )

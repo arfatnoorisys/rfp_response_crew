@@ -4,10 +4,10 @@ Multi-agent AI system for **Noorisys** that transforms government, banking, and 
 
 ## Current Implementation Status
 
-**Phase 2 — Database & File Storage (Active)**
+**Phase 3 — AI Provider Integration (Active)**
 
-- Implemented: `src/` modular-monolith layout, Python 3.12 + `uv` environment, typed Pydantic Settings (`python-dotenv`), minimal Streamlit bootstrap, Neon PostgreSQL + `pgvector` + SQLAlchemy 2.x models (`runs`, `run_steps`, `requirements`, `drafts`, `approvals`, `library_documents`, `library_chunks`), Alembic migrations, `langgraph-checkpoint-postgres` persistence, `boto3` S3-compatible storage client, `pytest` unit & integration suite, Ruff config, and GitHub Actions CI.
-- Not yet implemented: Six AI agents, LangGraph workflow graph, Gemini/Cloudflare integrations, Langfuse tracing, PDF extraction, and `.docx` export (Phases 3–13).
+- Implemented: `src/` modular-monolith layout, Python 3.12 + `uv` environment, typed Pydantic Settings (`python-dotenv`), minimal Streamlit bootstrap, Neon PostgreSQL + `pgvector` + SQLAlchemy 2.x models, Alembic migrations, `langgraph-checkpoint-postgres` persistence, `boto3` S3-compatible storage client, `src/providers/` (Google Gemini via `langchain-google-genai`, Cloudflare Workers AI via `httpx`, central `ProviderRouter`, and `run_steps` USD 3.00 `Decimal` cost tracking), `pytest` unit & integration suite, Ruff config, and GitHub Actions CI.
+- Not yet implemented: Six AI agents, LangGraph workflow graph, Langfuse tracing, PDF extraction, and `.docx` export (Phases 4–13).
 
 ## Technology Stack
 
@@ -80,9 +80,9 @@ uv run pytest
 
 Integration tests under `tests/integration/` automatically skip if `DATABASE_URL` or `S3_BUCKET_NAME` is not configured.
 
-## Database & Storage Setup (Phase 2)
+## Database, Storage & Providers (Phases 2–3)
 
-See [docs/DATABASE.md](docs/DATABASE.md) and [docs/STORAGE.md](docs/STORAGE.md) for full details.
+See [docs/DATABASE.md](docs/DATABASE.md), [docs/STORAGE.md](docs/STORAGE.md), and [docs/PROVIDERS.md](docs/PROVIDERS.md) for full details.
 
 ```bash
 # Apply Alembic database migrations (requires DATABASE_URL)
