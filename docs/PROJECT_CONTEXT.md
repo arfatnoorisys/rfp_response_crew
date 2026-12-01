@@ -133,11 +133,12 @@ Do not introduce Dockerfiles or Docker Compose configuration. Render uses `.pyth
 
 ## 13. Current Implementation Status
 
-- **Active Phase**: Phase 2 (Database & File Storage) — *Implemented on `feature/phase-2-database-storage`*.
+- **Active Phase**: Phase 3 (AI Provider Integration) — *Implemented on `feature/phase-3-ai-provider-integration`*.
 - **Implemented**:
   - **Phase 1**: Repository structure (`src/`), Python 3.12 + `uv` environment, `.env` / `.env.example` + Pydantic Settings, minimal Streamlit bootstrap (`app.py` -> `src/ui/app.py`), `pytest` suite, Ruff config, GitHub Actions CI, and official engineering skills.
   - **Phase 2**: Neon PostgreSQL + `pgvector` (`vector` extension enabled), SQLAlchemy 2.x engine/session lifecycle (`src/database/`), Alembic migration infrastructure (`alembic/`), seven application tables (`runs`, `run_steps`, `requirements`, `drafts`, `approvals`, `library_documents`, `library_chunks`), official `langgraph-checkpoint-postgres` (`PostgresSaver`) persistence with strict Msgpack deserialization, and `boto3` S3-compatible storage client (`src/storage/`).
-- **Not Yet Implemented**: Remaining Phase 3–13 features (six AI agents, LangGraph workflow graph, Gemini/Cloudflare providers, PDF extraction, embedding pipeline, Langfuse tracing, `.docx` export, and full Streamlit workspace).
+  - **Phase 3**: AI provider abstraction (`src/providers/`), Google Gemini adapter (`langchain-google-genai`), Cloudflare Workers AI adapter (`httpx`), central `ProviderRouter` with initial agent assignments, bounded retries, opt-in fallback, and `run_steps` `Decimal` cost tracking with USD 3.00 per-run budget enforcement.
+- **Not Yet Implemented**: Remaining Phase 4–13 features (six AI agents, LangGraph workflow graph, PDF extraction, embedding pipeline, Langfuse tracing, `.docx` export, and full Streamlit workspace).
 
 ## 14. Explicit Out-of-Scope Items
 
