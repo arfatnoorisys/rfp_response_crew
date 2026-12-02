@@ -4,10 +4,10 @@ Multi-agent AI system for **Noorisys** that transforms government, banking, and 
 
 ## Current Implementation Status
 
-**Phase 3 — AI Provider Integration (Active)**
+**Phase 4 — Document Management, Knowledge Library & Retrieval (Active)**
 
-- Implemented: `src/` modular-monolith layout, Python 3.12 + `uv` environment, typed Pydantic Settings (`python-dotenv`), minimal Streamlit bootstrap, Neon PostgreSQL + `pgvector` + SQLAlchemy 2.x models, Alembic migrations, `langgraph-checkpoint-postgres` persistence, `boto3` S3-compatible storage client, `src/providers/` (Google Gemini via `langchain-google-genai`, Cloudflare Workers AI via `httpx`, central `ProviderRouter`, and `run_steps` USD 3.00 `Decimal` cost tracking), `pytest` unit & integration suite, Ruff config, and GitHub Actions CI.
-- Not yet implemented: Six AI agents, LangGraph workflow graph, Langfuse tracing, PDF extraction, and `.docx` export (Phases 4–13).
+- Implemented: `src/` modular-monolith layout, Python 3.12 + `uv` environment, typed Pydantic Settings (`python-dotenv`), Neon PostgreSQL + `pgvector` + SQLAlchemy 2.x models, Alembic migrations, `langgraph-checkpoint-postgres` persistence, `boto3` S3-compatible storage client, `src/providers/` (Google Gemini + Cloudflare Workers AI + `gemini-embedding-001` multilingual embeddings), Phase 4 document validation/extraction (`pypdf`, `python-docx`, `openpyxl`, CSV, Markdown), heading-aware chunking, pgvector semantic retrieval with strict benchmark/tender isolation, business configuration (`rate_cards`, `estimation_templates`, `proposal_templates`), and the 8-page Streamlit Knowledge Library & Admin workspace.
+- Not yet implemented: Six AI agents, LangGraph workflow graph, Langfuse tracing, and `.docx` export (Phases 5–13).
 
 ## Technology Stack
 
@@ -80,9 +80,9 @@ uv run pytest
 
 Integration tests under `tests/integration/` automatically skip if `DATABASE_URL` or `S3_BUCKET_NAME` is not configured.
 
-## Database, Storage & Providers (Phases 2–3)
+## Database, Storage, Providers & Knowledge Library (Phases 2–4)
 
-See [docs/DATABASE.md](docs/DATABASE.md), [docs/STORAGE.md](docs/STORAGE.md), and [docs/PROVIDERS.md](docs/PROVIDERS.md) for full details.
+See [docs/DATABASE.md](docs/DATABASE.md), [docs/STORAGE.md](docs/STORAGE.md), [docs/PROVIDERS.md](docs/PROVIDERS.md), and [docs/KNOWLEDGE_LIBRARY.md](docs/KNOWLEDGE_LIBRARY.md) for full details.
 
 ```bash
 # Apply Alembic database migrations (requires DATABASE_URL)

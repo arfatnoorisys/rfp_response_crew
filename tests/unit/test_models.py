@@ -12,16 +12,19 @@ from src.database.engine import (
 from src.database.models import (  # noqa: F401 - ensure all models are registered
     Approval,
     Draft,
+    EstimationTemplate,
     LibraryChunk,
     LibraryDocument,
+    ProposalTemplate,
+    RateCard,
     Requirement,
     Run,
     RunStep,
 )
 
 
-def test_all_seven_application_tables_registered() -> None:
-    """Base.metadata contains exactly the seven Phase 2 application tables."""
+def test_all_application_tables_registered() -> None:
+    """Base.metadata contains all Phase 2 and Phase 4 application tables."""
     expected_tables = {
         "runs",
         "run_steps",
@@ -30,6 +33,9 @@ def test_all_seven_application_tables_registered() -> None:
         "approvals",
         "library_documents",
         "library_chunks",
+        "rate_cards",
+        "estimation_templates",
+        "proposal_templates",
     }
     assert set(Base.metadata.tables.keys()) == expected_tables
 

@@ -38,7 +38,7 @@ The initial Alembic migration executes `CREATE EXTENSION IF NOT EXISTS vector` a
 - `library_chunks.embedding` uses an unconstrained `vector` column (`pgvector.sqlalchemy.Vector()`) because the multilingual (English/French) embedding model has not yet been finalized.
 - No dimension-specific HNSW index is created in Phase 2 (`pgvector` requires a fixed dimension or cast expression for HNSW indexes). The HNSW index will be added in the Knowledge Base phase once the embedding dimension is selected.
 
-## 5. Application Schema (7 Tables)
+## 5. Application Schema (10 Tables)
 
 | Table | Purpose | Key Constraints & Relationships |
 |---|---|---|
@@ -47,8 +47,11 @@ The initial Alembic migration executes `CREATE EXTENSION IF NOT EXISTS vector` a
 | `requirements` | Extracted Must/Should items | FK `run_id -> runs.id` (`CASCADE`); unique `(run_id, requirement_id)`; checks on `priority` & `status` |
 | `drafts` | Versioned proposal sections | FK `run_id -> runs.id` (`CASCADE`); unique `(run_id, section, version)`; checks on `language` & `status` |
 | `approvals` | Human approval checkpoints | FK `run_id -> runs.id` (`CASCADE`); unique `(run_id, checkpoint_type)` |
-| `library_documents` | Past proposals & case studies | Unique `storage_key`, unique `content_hash`; JSONB `metadata` (mapped as `doc_metadata`) |
-| `library_chunks` | Chunks & vector embeddings | FK `document_id -> library_documents.id` (`CASCADE`); unique `(document_id, chunk_index)`; `vector` `embedding` |
+| `library_documents` | Tenders, proposals, case studies & benchmarks | Unique `storage_key`, `content_hash`; checks on `document_type`, `data_classification`, `approval_status`, `ingestion_status`; versioning & `associated_tender_id` |
+| `library_chunks` | Chunks & pgvector embeddings | FK `document_id -> library_documents.id` (`CASCADE`); unique `(document_id, chunk_index)`; `content_hash`, `embedding_model`, `embedding_dimensions`, `embedding_fingerprint`, `vector` `embedding` |
+| `rate_cards` | Versioned USD hourly rate cards | Checks on `version >= 1` & `status`; JSONB `entries` |
+| `estimation_templates` | Versioned `Modules × Roles × Hours` templates | Checks on `version >= 1` & `contingency_pct`; JSONB `items` |
+| `proposal_templates` | Versioned fixed-section proposal templates | Check on `version >= 1`; JSONB `sections` |
 
 Deleting a `Run` cascades only to run-owned tables (`run_steps`, `requirements`, `drafts`, `approvals`) and never affects `library_documents` or `library_chunks`.
 

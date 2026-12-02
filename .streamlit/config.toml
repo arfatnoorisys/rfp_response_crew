@@ -1,0 +1,6 @@
+[theme]
+font = "sans-serif"
+baseFontSize = 14
+headingFontSizes = ["1.6rem", "1.25rem", "1.05rem"]
+paddingTop = "1.5rem"
+paddingBottom = "2rem"

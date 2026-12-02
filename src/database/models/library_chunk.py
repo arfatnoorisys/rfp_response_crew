@@ -13,6 +13,7 @@ from sqlalchemy import (
     ForeignKey,
     Index,
     Integer,
+    String,
     Text,
     UniqueConstraint,
     func,
@@ -41,6 +42,7 @@ class LibraryChunk(UUIDPrimaryKeyMixin, Base):
         ),
         UniqueConstraint("document_id", "chunk_index", name="document_chunk_index"),
         Index("ix_library_chunks_document_id", "document_id"),
+        Index("ix_library_chunks_content_hash", "content_hash"),
     )
 
     document_id: Mapped[UUID] = mapped_column(
@@ -50,8 +52,13 @@ class LibraryChunk(UUIDPrimaryKeyMixin, Base):
     )
     chunk_index: Mapped[int] = mapped_column(Integer, nullable=False)
     content: Mapped[str] = mapped_column(Text, nullable=False)
+    content_hash: Mapped[str | None] = mapped_column(String(64), nullable=True)
     page_start: Mapped[int | None] = mapped_column(Integer, nullable=True)
     page_end: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    section_heading: Mapped[str | None] = mapped_column(String(512), nullable=True)
+    embedding_model: Mapped[str | None] = mapped_column(String(128), nullable=True)
+    embedding_dimensions: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    embedding_fingerprint: Mapped[str | None] = mapped_column(String(128), nullable=True)
     # Named chunk_metadata in Python to avoid shadowing DeclarativeBase.metadata.
     chunk_metadata: Mapped[dict[str, Any]] = mapped_column(
         "metadata",
@@ -59,7 +66,6 @@ class LibraryChunk(UUIDPrimaryKeyMixin, Base):
         nullable=False,
         default=dict,
     )
-    # Dimension-less vector column until multilingual embedding model is finalized.
     embedding: Mapped[list[float] | None] = mapped_column(Vector(), nullable=True)
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True),
