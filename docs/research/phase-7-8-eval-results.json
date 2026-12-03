@@ -1,0 +1,146 @@
+{
+  "evaluated_count": 6,
+  "within_25_pct_count": 4,
+  "results": [
+    {
+      "tender_id": "21f690dd-312a-40c3-a623-f49dde58de6f",
+      "tender_title": "AI customer-support chatbot",
+      "language": "en",
+      "run_id": "ea30249e-7a67-4dee-9474-fbd78eb74f12",
+      "research_status": "completed",
+      "estimation_status": "completed",
+      "parallel_execution_status": "completed",
+      "evidence_count": 16,
+      "missing_evidence_warnings": 2,
+      "unsupported_areas": [
+        "Specific multi-turn session handling for energy utility property faults, bills, and meter readings (though general customer support conversational workflows are supported).",
+        "Multi-lingual support explicitly verified for Welsh, Polish, Urdu, Punjabi, and Arabic dictionaries and safety guardrails."
+      ],
+      "module_count": 8,
+      "total_hours": 2930.0,
+      "agent_total_usd": 115977.5,
+      "tech_lead_total_usd": 128857.5,
+      "tech_lead_doc": "Tech Lead Estimate - AI Customer Support Chatbot",
+      "deviation_pct": 10.0,
+      "within_25_pct": true,
+      "run_ai_cost_usd": 0.082418
+    },
+    {
+      "tender_id": "067c6c4b-01fc-426d-b3cb-ec7ffa8f463a",
+      "tender_title": "E-commerce marketplace",
+      "language": "fr",
+      "run_id": "a4c18675-c3bf-4e84-bc53-d12a05ab7f5b",
+      "research_status": "completed",
+      "estimation_status": "completed",
+      "parallel_execution_status": "completed",
+      "evidence_count": 7,
+      "missing_evidence_warnings": 2,
+      "unsupported_areas": [
+        "Obtention de licences ou d'agr\u00e9ments financiers et d'interm\u00e9diation financi\u00e8re r\u00e9glement\u00e9e",
+        "Conseils juridiques, r\u00e9glementaires, sanitaires, douaniers, comptables ou fiscaux"
+      ],
+      "module_count": 10,
+      "total_hours": 3990.0,
+      "agent_total_usd": 152593.5,
+      "tech_lead_total_usd": 141852.5,
+      "tech_lead_doc": "Tech Lead Estimate - E-commerce Marketplace",
+      "deviation_pct": 7.57,
+      "within_25_pct": true,
+      "run_ai_cost_usd": 0.093815
+    },
+    {
+      "tender_id": "b16259fd-39d6-428a-84f3-fe0f8b34779d",
+      "tender_title": "Logistics tracking platform",
+      "language": "en",
+      "run_id": "0714532b-ba7f-4807-b71c-e3f562e2f2b4",
+      "research_status": "completed",
+      "estimation_status": "completed",
+      "parallel_execution_status": "completed",
+      "evidence_count": 13,
+      "missing_evidence_warnings": 2,
+      "unsupported_areas": [
+        "Specific South African regulatory frameworks such as POPIA compliance cross-border transfer disclosures (Section 72) and Cybercrimes Act, 2020 legal nuances have general technical security coverage but lack explicit local statutory validation in the retrieved technical chunks.",
+        "Specific regional corridor configurations for South African municipal boundaries and toll road data."
+      ],
+      "module_count": 9,
+      "total_hours": 5860.0,
+      "agent_total_usd": 231035.0,
+      "tech_lead_total_usd": 170154.0,
+      "tech_lead_doc": "Tech Lead Estimate - Logistics Tracking Platform",
+      "deviation_pct": 35.78,
+      "within_25_pct": false,
+      "run_ai_cost_usd": 0.093687
+    },
+    {
+      "tender_id": "ce63b626-426a-4e0e-8b25-c32f76c4cc72",
+      "tender_title": "Hospital management system",
+      "language": "en",
+      "run_id": "453d9774-d125-4f27-97e2-ab119b704422",
+      "research_status": "completed",
+      "estimation_status": "completed",
+      "parallel_execution_status": "completed",
+      "evidence_count": 16,
+      "missing_evidence_warnings": 2,
+      "unsupported_areas": [
+        "Comprehensive turnkey Integrated Hospital Management Information System (HMIS) covering specialized clinical sub-domains like radiology/PACS, laboratory analyzer bidirectional HL7/ASTM middleware, pharmacy controlled-substance registers, and hospital multi-facility billing/insurance claims lifecycle across Kenyan healthcare regulatory bodies.",
+        "Specific Kenyan national health information exchange profiles, statutory health registries, and direct integration with specific national insurance schemes (such as SHA/NHIF) unless covered by general FHIR and REST interface capabilities."
+      ],
+      "module_count": 10,
+      "total_hours": 4640.0,
+      "agent_total_usd": 185000.5,
+      "tech_lead_total_usd": 232047.0,
+      "tech_lead_doc": "Tech Lead Estimate - Hospital Management System",
+      "deviation_pct": 20.27,
+      "within_25_pct": true,
+      "run_ai_cost_usd": 0.087057
+    },
+    {
+      "tender_id": "8c382007-c9e2-4407-8807-6206a88d49bb",
+      "tender_title": "Mobile-money app",
+      "language": "fr",
+      "run_id": "aa4c284a-6a35-48d8-8690-ba36f8f853fe",
+      "research_status": "completed",
+      "estimation_status": "completed",
+      "parallel_execution_status": "completed",
+      "evidence_count": 16,
+      "missing_evidence_warnings": 3,
+      "unsupported_areas": [
+        "D\u00e9tention directe d'un agr\u00e9ment d'\u00e9metteur de monnaie \u00e9lectronique (EME) de la BCEAO par le soumissionnaire principal Noorisys (requis par REQ-062)",
+        "Int\u00e9gration native sp\u00e9cifique avec la Plateforme Interop\u00e9rable du Syst\u00e8me de Paiement Instantan\u00e9 (PI-SPI) de la BCEAO en R\u00e9publique du S\u00e9n\u00e9gal",
+        "Application stricte et exhaustive de la r\u00e9glementation sp\u00e9cifique UEMOA/BCEAO relative \u00e0 la comptabilisation de la monnaie \u00e9lectronique (Instruction n\u00b0 001-01-2020) et au cadre LBC/FT/FP local"
+      ],
+      "module_count": 10,
+      "total_hours": 4780.0,
+      "agent_total_usd": 194304.0,
+      "tech_lead_total_usd": 164421.25,
+      "tech_lead_doc": "Tech Lead Estimate - Mobile Money Application",
+      "deviation_pct": 18.17,
+      "within_25_pct": true,
+      "run_ai_cost_usd": 0.078079
+    },
+    {
+      "tender_id": "3a6de394-2512-44c7-b08d-2f2380b63f0a",
+      "tender_title": "Government services portal",
+      "language": "en",
+      "run_id": "5cae78fc-7299-4f4f-a841-11abe143af1a",
+      "research_status": "completed",
+      "estimation_status": "completed",
+      "parallel_execution_status": "completed",
+      "evidence_count": 6,
+      "missing_evidence_warnings": 3,
+      "unsupported_areas": [
+        "Specific physical submission requirements at NDSCA Headquarters in Accra, Ghana (REQ-001, REQ-002, REQ-070, REQ-076, REQ-078)",
+        "Exact national shared infrastructure components in Ghana such as GhanaPostGPS, GHIPSS Instant Pay, and Government PKI (REQ-004, REQ-038, REQ-089)",
+        "Specific local statutory compliance under Ghanaian Acts (Act 843, Act 1038, VAT, NHIL, GETFund, Bank of Ghana guarantees) (REQ-043, REQ-045, REQ-069, Q-071, REQ-079)"
+      ],
+      "module_count": 9,
+      "total_hours": 11980.0,
+      "agent_total_usd": 477514.5,
+      "tech_lead_total_usd": 180872.0,
+      "tech_lead_doc": "Tech Lead Estimate - Government Services Portal",
+      "deviation_pct": 164.01,
+      "within_25_pct": false,
+      "run_ai_cost_usd": 0.16588
+    }
+  ]
+}

@@ -57,6 +57,11 @@ def render_app() -> None:
                     title="Checkpoint 1: Compliance matrix review",
                     icon=":material/verified_user:",
                 ),
+                st.Page(
+                    _PAGES_DIR / "research_and_estimation.py",
+                    title="Research & estimation (parallel)",
+                    icon=":material/hub:",
+                ),
             ],
             "Business Configuration": [
                 st.Page(

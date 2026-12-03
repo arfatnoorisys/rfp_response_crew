@@ -3,7 +3,8 @@
 from __future__ import annotations
 
 import logging
-from contextlib import nullcontext
+from collections.abc import Callable
+from contextlib import AbstractContextManager, nullcontext
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from decimal import Decimal
@@ -17,12 +18,20 @@ from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
 from src.agents.analyst import ANALYST_PROMPT_VERSION, analyze_tender_pages
+from src.agents.estimator import ESTIMATOR_VERSION, EstimatorError, run_estimator
+from src.agents.researcher import RESEARCHER_VERSION, ResearcherError, run_researcher
 from src.config import Settings
 from src.database.checkpoint import open_checkpointer
 from src.database.models.library_document import LibraryDocument
 from src.database.models.run import Run
 from src.database.models.run_step import RunStep
+from src.database.session import session_scope
 from src.graph.phase6_graph import RFPWorkflowState, build_phase6_graph, compute_thread_id
+from src.graph.phase8_graph import (
+    Phase8WorkflowState,
+    build_phase8_parallel_graph,
+    compute_phase8_parallel_thread_id,
+)
 from src.observability.langfuse_client import (
     flush_langfuse,
     get_langfuse_client,
@@ -41,11 +50,21 @@ from src.providers.cost_tracker import (
 )
 from src.providers.router import ProviderRouter
 from src.schemas.analysis_result import TenderAnalysisResult
+from src.schemas.estimate import EstimateResult
+from src.schemas.evidence import ResearchResult
 from src.services.approval_service import (
     ApprovalRequiredError,
     authorize_run_actor,
     get_checkpoint_1_approval,
     verify_checkpoint_1_approval,
+)
+from src.services.estimation_service import (
+    EstimatorConfigError,
+    EstimatorValidationError,
+    get_active_estimation_template,
+    get_active_rate_card,
+    load_estimate_result,
+    save_estimate_result,
 )
 from src.services.pdf_service import (
     PDFExtractionError,
@@ -53,6 +72,7 @@ from src.services.pdf_service import (
     load_and_extract_tender_pdf,
 )
 from src.services.requirement_service import load_analysis_result, save_analysis_result
+from src.services.retrieval import RetrievalService, load_research_result, save_research_result
 from src.storage.s3 import S3Storage
 
 MAX_RUN_STEPS = 40
@@ -87,6 +107,10 @@ def _sanitize_run_error(exc: Exception) -> str:
         return "AI provider request failed; you can safely resume this run."
     if isinstance(exc, ApprovalRequiredError):
         return str(exc)
+    if isinstance(exc, (EstimatorConfigError, EstimatorValidationError, EstimatorError)):
+        return str(exc)
+    if isinstance(exc, ResearcherError):
+        return str(exc)
     return f"Workflow failed ({type(exc).__name__})."
 
 
@@ -116,6 +140,58 @@ class Checkpoint1ResumeOutcome:
     current_step: str | None
     requirements_version: int
     already_settled: bool = False
+
+
+@dataclass(frozen=True, slots=True)
+class Phase8ParallelOutcome:
+    """Result returned after Phase 8 parallel Researcher + Estimator execution."""
+
+    run_id: UUID
+    thread_id: str
+    trace_id: str
+    research_status: str
+    estimation_status: str
+    parallel_execution_status: str
+    research_result: ResearchResult | None
+    estimate_result: EstimateResult | None
+    research_error: str | None
+    estimation_error: str | None
+    total_cost_usd: Decimal
+    reused_research: bool = False
+    reused_estimate: bool = False
+
+
+def compute_research_idempotency_key(
+    *,
+    run_id: UUID,
+    requirements_version: int,
+    researcher_version: str = RESEARCHER_VERSION,
+) -> str:
+    """Build a stable idempotency key for Researcher execution bound to requirements_version."""
+    digest = sha256(f"{run_id}:v{requirements_version}:{researcher_version}".encode()).hexdigest()[
+        :20
+    ]
+    return f"researcher:{researcher_version}:v{requirements_version}:{digest}"
+
+
+def compute_estimation_idempotency_key(
+    *,
+    run_id: UUID,
+    requirements_version: int,
+    rate_card_version: int,
+    template_version: int,
+    estimator_version: str = ESTIMATOR_VERSION,
+) -> str:
+    """Build a stable idempotency key for Estimator bound to requirements, rate card & template."""
+    raw = (
+        f"{run_id}:v{requirements_version}:rc{rate_card_version}:"
+        f"tpl{template_version}:{estimator_version}"
+    ).encode()
+    digest = sha256(raw).hexdigest()[:20]
+    return (
+        f"estimator:{estimator_version}:v{requirements_version}:"
+        f"rc{rate_card_version}:tpl{template_version}:{digest}"
+    )
 
 
 def compute_analysis_idempotency_key(
@@ -697,3 +773,509 @@ def resume_checkpoint_1(
         requirements_version=run.requirements_version or 1,
         already_settled=False,
     )
+
+
+def get_parallel_branch_duration_ms(session: Session, run_id: UUID) -> int:
+    """Return total recorded duration (ms) for Researcher and Estimator steps on a run."""
+    stmt = select(RunStep).where(
+        RunStep.run_id == run_id,
+        RunStep.agent_name.in_(("researcher", "estimator")),
+    )
+    steps = session.scalars(stmt).all()
+    return sum(
+        int((step.completed_at - step.started_at).total_seconds() * 1000)
+        for step in steps
+        if step.started_at and step.completed_at
+    )
+
+
+def _build_phase8_nodes(
+    *,
+    run_id: UUID,
+    actor: str | None,
+    session_factory: Callable[[], AbstractContextManager[Session]],
+    router: ProviderRouter,
+    retrieval_service: RetrievalService,
+    budget_usd: Decimal,
+    max_steps: int,
+    langfuse_client: Any,
+    branch_tracker: dict[str, bool],
+) -> tuple[
+    Callable[[Phase8WorkflowState], dict[str, Any]],
+    Callable[[Phase8WorkflowState], dict[str, Any]],
+    Callable[[Phase8WorkflowState], dict[str, Any]],
+    Callable[[Phase8WorkflowState], dict[str, Any]],
+]:
+    """Build independent, session-safe LangGraph nodes for Phase 8 parallel execution."""
+
+    def approval_gate_node(state: Phase8WorkflowState) -> dict[str, Any]:
+        with session_factory() as s:
+            approval = verify_checkpoint_1_approval(s, run_id=run_id, actor=actor)
+            run = s.get(Run, run_id)
+            if run is None:
+                raise SupervisorError(f"Run {run_id} was not found.")
+            req_ver = approval.requirements_version or (run.requirements_version or 1)
+            run.status = "running"
+            run.current_step = "parallel_research_and_estimation"
+            run.parallel_execution_status = "running"
+            run.error_message = None
+            if run.started_at is None:
+                run.started_at = datetime.now(UTC)
+            s.flush()
+
+        record_checkpoint_event(
+            langfuse_client,
+            run_id=run_id,
+            event_name="phase_8_parallel_started",
+            user_id=actor,
+            metadata={
+                "workflow_stage": "parallel_execution",
+                "requirements_version": req_ver,
+                "parallel_execution_status": "running",
+            },
+        )
+        return {
+            "approved_requirements_version": req_ver,
+            "parallel_execution_status": "running",
+        }
+
+    def _persist_branch_error(
+        *,
+        agent_name: str,
+        step_name: str,
+        idemp_key: str,
+        exc: Exception,
+    ) -> tuple[str, str]:
+        safe_err = _sanitize_run_error(exc)
+        branch_status = (
+            "retry_required" if isinstance(exc, ProviderError) and exc.retryable else "failed"
+        )
+        try:
+            with session_factory() as err_s:
+                if get_completed_step(err_s, run_id, idemp_key) is None:
+                    record_step_cost(
+                        err_s,
+                        run_id=run_id,
+                        agent_name=agent_name,
+                        step_name=step_name,
+                        idempotency_key=idemp_key,
+                        status="failed",
+                        cost_usd=Decimal("0"),
+                        error_message=safe_err,
+                    )
+                run = err_s.get(Run, run_id)
+                if run is not None:
+                    if agent_name == "researcher":
+                        run.research_status = branch_status
+                        run.research_error = safe_err
+                    else:
+                        run.estimation_status = branch_status
+                        run.estimation_error = safe_err
+                    err_s.flush()
+        except Exception:
+            _LOGGER.exception("Failed persisting %s error state for run %s", agent_name, run_id)
+        record_checkpoint_event(
+            langfuse_client,
+            run_id=run_id,
+            event_name=f"{agent_name}_branch_failed",
+            user_id=actor,
+            level="ERROR",
+            status_message=type(exc).__name__,
+            metadata={"agent": agent_name, f"{agent_name}_status": branch_status},
+        )
+        return branch_status, safe_err
+
+    def _reserve_branch_or_reuse(
+        *,
+        agent_name: str,
+        step_name: str,
+        idemp_key: str,
+        check_persisted: Callable[[Session], Any | None],
+    ) -> Any | None:
+        """Short TX 1: reuse completed result or reserve step and release lock."""
+        with session_factory() as prep_s:
+            completed = get_completed_step(prep_s, run_id, idemp_key)
+            persisted = check_persisted(prep_s)
+            if completed is not None and persisted is not None:
+                run = prep_s.get(Run, run_id)
+                if run is not None:
+                    if agent_name == "researcher":
+                        run.research_status = "completed"
+                        run.research_error = None
+                    else:
+                        run.estimation_status = "completed"
+                        run.estimation_error = None
+                    prep_s.flush()
+                return persisted
+
+            run = prep_s.get(Run, run_id)
+            if run is None:
+                raise SupervisorError(f"Run {run_id} was not found.")
+            if agent_name == "researcher":
+                run.research_status = "running"
+                run.research_error = None
+            else:
+                run.estimation_status = "running"
+                run.estimation_error = None
+            check_run_budget(prep_s, run_id, budget_usd=budget_usd, lock_row=True)
+            try:
+                reserve_run_step(
+                    prep_s,
+                    run_id=run_id,
+                    agent_name=agent_name,
+                    step_name=step_name,
+                    idempotency_key=idemp_key,
+                    max_steps=max_steps,
+                )
+            except ValueError as exc:
+                raise MaxStepsExceededError(str(exc)) from exc
+            prep_s.flush()
+        return None
+
+    def researcher_node(state: Phase8WorkflowState) -> dict[str, Any]:
+        req_ver = int(
+            state.get("approved_requirements_version") or state.get("requirements_version") or 1
+        )
+        research_key = compute_research_idempotency_key(
+            run_id=run_id,
+            requirements_version=req_ver,
+        )
+        try:
+            reused = _reserve_branch_or_reuse(
+                agent_name="researcher",
+                step_name="researcher_evidence",
+                idemp_key=research_key,
+                check_persisted=lambda s: (
+                    res
+                    if (res := load_research_result(s, run_id)) is not None
+                    and res.requirements_version == req_ver
+                    else None
+                ),
+            )
+            if reused is not None:
+                branch_tracker["reused_research"] = True
+                return {
+                    "research_status": "completed",
+                    "research_error": None,
+                    "research_evidence_count": len(reused.evidence_items),
+                }
+
+            with observe_run_stage(
+                langfuse_client,
+                run_id=run_id,
+                name="researcher_branch",
+                as_type="agent",
+                trace_name=f"rfp_run:{run_id}",
+                user_id=actor,
+                metadata={
+                    "agent": "researcher",
+                    "workflow_stage": "parallel_research",
+                    "requirements_version": req_ver,
+                },
+            ) as branch_obs:
+                with session_factory() as exec_s:
+                    result = run_researcher(
+                        exec_s,
+                        run_id=run_id,
+                        expected_requirements_version=req_ver,
+                        actor=actor,
+                        retrieval_service=retrieval_service,
+                        router=router,
+                        idempotency_key=research_key,
+                    )
+                    save_research_result(exec_s, run_id=run_id, result=result)
+                    if get_completed_step(exec_s, run_id, research_key) is None:
+                        record_step_cost(
+                            exec_s,
+                            run_id=run_id,
+                            agent_name="researcher",
+                            step_name="researcher_evidence",
+                            idempotency_key=research_key,
+                            status="completed",
+                            cost_usd=Decimal("0"),
+                            output_data={
+                                "evidence_count": len(result.evidence_items),
+                                "matched_document_count": result.matched_document_count,
+                            },
+                        )
+                    run = exec_s.get(Run, run_id)
+                    if run is not None:
+                        run.research_status = "completed"
+                        run.research_error = None
+                    exec_s.flush()
+
+                if branch_obs is not None:
+                    branch_obs.update(
+                        metadata={
+                            "research_status": "completed",
+                            "evidence_count": len(result.evidence_items),
+                            "matched_document_count": result.matched_document_count,
+                            "retrieval_duration_ms": result.retrieval_duration_ms,
+                        }
+                    )
+                return {
+                    "research_status": "completed",
+                    "research_error": None,
+                    "research_evidence_count": len(result.evidence_items),
+                }
+        except Exception as exc:
+            _LOGGER.warning("Researcher branch failed for run %s (%s).", run_id, type(exc).__name__)
+            branch_status, safe_err = _persist_branch_error(
+                agent_name="researcher",
+                step_name="researcher_evidence",
+                idemp_key=research_key,
+                exc=exc,
+            )
+            return {
+                "research_status": branch_status,
+                "research_error": safe_err,
+                "research_evidence_count": 0,
+            }
+
+    def estimator_node(state: Phase8WorkflowState) -> dict[str, Any]:
+        req_ver = int(
+            state.get("approved_requirements_version") or state.get("requirements_version") or 1
+        )
+        est_key = f"estimator:{ESTIMATOR_VERSION}:v{req_ver}:unresolved"
+        try:
+            with session_factory() as cfg_s:
+                rate_card = get_active_rate_card(cfg_s)
+                template = get_active_estimation_template(cfg_s)
+                est_key = compute_estimation_idempotency_key(
+                    run_id=run_id,
+                    requirements_version=req_ver,
+                    rate_card_version=rate_card.version,
+                    template_version=template.version,
+                )
+
+            reused = _reserve_branch_or_reuse(
+                agent_name="estimator",
+                step_name="estimator_pricing",
+                idemp_key=est_key,
+                check_persisted=lambda s: (
+                    est
+                    if (est := load_estimate_result(s, run_id)) is not None
+                    and est.requirements_version == req_ver
+                    and est.rate_card_version == rate_card.version
+                    and est.estimation_template_version == template.version
+                    else None
+                ),
+            )
+            if reused is not None:
+                branch_tracker["reused_estimate"] = True
+                return {
+                    "estimation_status": "completed",
+                    "estimation_error": None,
+                    "estimation_total_cost_usd": str(reused.total_cost_usd),
+                }
+
+            with observe_run_stage(
+                langfuse_client,
+                run_id=run_id,
+                name="estimator_branch",
+                as_type="agent",
+                trace_name=f"rfp_run:{run_id}",
+                user_id=actor,
+                metadata={
+                    "agent": "estimator",
+                    "workflow_stage": "parallel_estimation",
+                    "requirements_version": req_ver,
+                    "rate_card_version": rate_card.version,
+                    "estimation_template_version": template.version,
+                },
+            ) as branch_obs:
+                with session_factory() as exec_s:
+                    estimate = run_estimator(
+                        exec_s,
+                        run_id=run_id,
+                        expected_requirements_version=req_ver,
+                        actor=actor,
+                        router=router,
+                        idempotency_key=est_key,
+                    )
+                    save_estimate_result(exec_s, run_id=run_id, result=estimate)
+                    run = exec_s.get(Run, run_id)
+                    if run is not None:
+                        run.estimation_status = "completed"
+                        run.estimation_error = None
+                    exec_s.flush()
+
+                if branch_obs is not None:
+                    branch_obs.update(
+                        metadata={
+                            "estimation_status": "completed",
+                            "module_count": len(estimate.modules),
+                            "total_hours": float(estimate.total_hours),
+                            "calculation_duration_ms": estimate.calculation_duration_ms,
+                            "rate_card_version": estimate.rate_card_version,
+                            "estimation_template_version": estimate.estimation_template_version,
+                        }
+                    )
+                return {
+                    "estimation_status": "completed",
+                    "estimation_error": None,
+                    "estimation_total_cost_usd": str(estimate.total_cost_usd),
+                }
+        except Exception as exc:
+            _LOGGER.warning("Estimator branch failed for run %s (%s).", run_id, type(exc).__name__)
+            branch_status, safe_err = _persist_branch_error(
+                agent_name="estimator",
+                step_name="estimator_pricing",
+                idemp_key=est_key,
+                exc=exc,
+            )
+            return {
+                "estimation_status": branch_status,
+                "estimation_error": safe_err,
+                "estimation_total_cost_usd": None,
+            }
+
+    def join_node(state: Phase8WorkflowState) -> dict[str, Any]:
+        with session_factory() as s:
+            run = s.get(Run, run_id)
+            if run is None:
+                raise SupervisorError(f"Run {run_id} was not found.")
+            r_status = state.get("research_status") or run.research_status
+            e_status = state.get("estimation_status") or run.estimation_status
+
+            if r_status == "completed" and e_status == "completed":
+                parallel_status = "completed"
+                run.parallel_execution_status = "completed"
+                run.status = "running"
+                run.current_step = "phase_8_completed"
+                run.error_message = None
+            elif "completed" in (r_status, e_status):
+                parallel_status = "partial_completed"
+                run.parallel_execution_status = "partial_completed"
+                run.status = "failed"
+                run.current_step = "parallel_retry_required"
+                run.error_message = (
+                    state.get("research_error")
+                    or state.get("estimation_error")
+                    or "One parallel branch failed and requires retry."
+                )
+            else:
+                parallel_status = "failed"
+                run.parallel_execution_status = "failed"
+                run.status = "failed"
+                run.current_step = "parallel_retry_required"
+                run.error_message = "Both Researcher and Estimator branches failed."
+            s.flush()
+
+        with observe_run_stage(
+            langfuse_client,
+            run_id=run_id,
+            name="join_research_and_estimation",
+            as_type="span",
+            user_id=actor,
+            metadata={
+                "workflow_stage": "parallel_join",
+                "research_status": r_status,
+                "estimation_status": e_status,
+                "parallel_execution_status": parallel_status,
+            },
+        ):
+            pass
+
+        return {
+            "parallel_execution_status": parallel_status,
+            "workflow_status": "phase_8_completed"
+            if parallel_status == "completed"
+            else "parallel_retry_required",
+        }
+
+    return approval_gate_node, researcher_node, estimator_node, join_node
+
+
+def run_phase8_parallel(
+    *,
+    run_id: UUID,
+    router: ProviderRouter,
+    retrieval_service: RetrievalService,
+    actor: str | None = None,
+    session_factory: Callable[[], AbstractContextManager[Session]] = session_scope,
+    budget_usd: Decimal = DEFAULT_RUN_BUDGET_USD,
+    max_steps: int = MAX_RUN_STEPS,
+    settings: Settings | None = None,
+    checkpointer: BaseCheckpointSaver[Any] | None = None,
+    langfuse_client: Any = None,
+) -> Phase8ParallelOutcome:
+    """Execute or safely recover Phase 8 concurrent Researcher + Estimator via LangGraph."""
+    lf_client = langfuse_client if langfuse_client is not None else get_langfuse_client(settings)
+
+    with session_factory() as s:
+        verify_checkpoint_1_approval(s, run_id=run_id, actor=actor)
+        run = s.get(Run, run_id)
+        if run is None:
+            raise SupervisorError(f"Run {run_id} was not found.")
+        _, trace_id = _ensure_run_correlation_ids(run)
+        thread_id = compute_phase8_parallel_thread_id(run.id)
+        req_ver = run.requirements_version or 1
+        lang: Literal["en", "fr"] = "fr" if run.language == "fr" else "en"
+        s.flush()
+
+    tracker = {"reused_research": False, "reused_estimate": False}
+    approval_gate_node, researcher_node, estimator_node, join_node = _build_phase8_nodes(
+        run_id=run_id,
+        actor=actor,
+        session_factory=session_factory,
+        router=router,
+        retrieval_service=retrieval_service,
+        budget_usd=budget_usd,
+        max_steps=max_steps,
+        langfuse_client=lf_client,
+        branch_tracker=tracker,
+    )
+
+    with _checkpointer_context(checkpointer, settings) as active_cp:
+        graph = build_phase8_parallel_graph(
+            approval_gate_node=approval_gate_node,
+            researcher_node=researcher_node,
+            estimator_node=estimator_node,
+            join_node=join_node,
+            checkpointer=active_cp,
+        )
+        config = {"configurable": {"thread_id": thread_id}}
+        initial_state: Phase8WorkflowState = {
+            "run_id": str(run_id),
+            "thread_id": thread_id,
+            "language": lang,
+            "requirements_version": req_ver,
+        }
+        with observe_run_stage(
+            lf_client,
+            run_id=run_id,
+            name="phase_8_parallel_workflow",
+            as_type="chain",
+            trace_name=f"rfp_run:{run_id}",
+            user_id=actor,
+            metadata={
+                "workflow_stage": "phase_8_parallel",
+                "requirements_version": req_ver,
+            },
+        ):
+            graph.invoke(initial_state, config)
+
+    flush_langfuse(lf_client)
+
+    with session_factory() as s:
+        run = s.get(Run, run_id)
+        assert run is not None
+        research_res = load_research_result(s, run_id)
+        estimate_res = load_estimate_result(s, run_id)
+        total_cost = get_run_total_cost(s, run_id)
+        return Phase8ParallelOutcome(
+            run_id=run_id,
+            thread_id=thread_id,
+            trace_id=trace_id,
+            research_status=run.research_status,
+            estimation_status=run.estimation_status,
+            parallel_execution_status=run.parallel_execution_status,
+            research_result=research_res,
+            estimate_result=estimate_res,
+            research_error=run.research_error,
+            estimation_error=run.estimation_error,
+            total_cost_usd=total_cost,
+            reused_research=tracker["reused_research"],
+            reused_estimate=tracker["reused_estimate"],
+        )

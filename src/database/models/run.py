@@ -17,6 +17,8 @@ from src.database.base import Base, TimestampMixin, UUIDPrimaryKeyMixin
 if TYPE_CHECKING:
     from src.database.models.approval import Approval
     from src.database.models.draft import Draft
+    from src.database.models.estimate import Estimate
+    from src.database.models.evidence_item import EvidenceItem
     from src.database.models.requirement import Requirement
     from src.database.models.run_step import RunStep
 
@@ -34,6 +36,19 @@ class Run(UUIDPrimaryKeyMixin, TimestampMixin, Base):
         CheckConstraint("language IN ('en', 'fr')", name="valid_language"),
         CheckConstraint("total_cost_usd >= 0", name="non_negative_cost"),
         CheckConstraint("requirements_version >= 1", name="positive_requirements_version"),
+        CheckConstraint(
+            "research_status IN ('pending', 'running', 'completed', 'failed', 'retry_required')",
+            name="valid_research_status",
+        ),
+        CheckConstraint(
+            "estimation_status IN ('pending', 'running', 'completed', 'failed', 'retry_required')",
+            name="valid_estimation_status",
+        ),
+        CheckConstraint(
+            "parallel_execution_status IN ('pending', 'waiting_approval', 'running', "
+            "'partial_completed', 'completed', 'failed', 'retry_required')",
+            name="valid_parallel_execution_status",
+        ),
         Index("ix_runs_created_at", "created_at"),
         Index("ix_runs_status", "status"),
         Index("ix_runs_tender_document_id", "tender_document_id"),
@@ -61,6 +76,15 @@ class Run(UUIDPrimaryKeyMixin, TimestampMixin, Base):
     langfuse_trace_id: Mapped[str | None] = mapped_column(String(64), nullable=True)
     requirements_version: Mapped[int] = mapped_column(Integer, nullable=False, default=1)
     analysis_result: Mapped[dict[str, Any] | None] = mapped_column(JSONB, nullable=True)
+    research_status: Mapped[str] = mapped_column(String(32), nullable=False, default="pending")
+    estimation_status: Mapped[str] = mapped_column(String(32), nullable=False, default="pending")
+    parallel_execution_status: Mapped[str] = mapped_column(
+        String(32), nullable=False, default="pending"
+    )
+    research_result: Mapped[dict[str, Any] | None] = mapped_column(JSONB, nullable=True)
+    estimation_result: Mapped[dict[str, Any] | None] = mapped_column(JSONB, nullable=True)
+    research_error: Mapped[str | None] = mapped_column(Text, nullable=True)
+    estimation_error: Mapped[str | None] = mapped_column(Text, nullable=True)
     error_message: Mapped[str | None] = mapped_column(Text, nullable=True)
     started_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     completed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
@@ -84,4 +108,15 @@ class Run(UUIDPrimaryKeyMixin, TimestampMixin, Base):
         back_populates="run",
         cascade="all, delete-orphan",
         passive_deletes=True,
+    )
+    evidence_items: Mapped[list[EvidenceItem]] = relationship(
+        back_populates="run",
+        cascade="all, delete-orphan",
+        passive_deletes=True,
+    )
+    estimate: Mapped[Estimate | None] = relationship(
+        back_populates="run",
+        cascade="all, delete-orphan",
+        passive_deletes=True,
+        uselist=False,
     )

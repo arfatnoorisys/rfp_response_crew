@@ -7,6 +7,7 @@ import re
 from collections.abc import Iterator, Mapping
 from contextlib import contextmanager
 from dataclasses import dataclass
+from hashlib import sha256
 from typing import Any, Literal
 from urllib.parse import urlparse
 from uuid import UUID
@@ -24,6 +25,17 @@ _SAFE_METADATA_KEYS = frozenset(
         "requirement_count",
         "must_count",
         "should_count",
+        "evidence_count",
+        "matched_document_count",
+        "module_count",
+        "total_hours",
+        "research_status",
+        "estimation_status",
+        "parallel_execution_status",
+        "retrieval_duration_ms",
+        "calculation_duration_ms",
+        "rate_card_version",
+        "estimation_template_version",
     }
 )
 
@@ -48,9 +60,20 @@ _SENSITIVE_KEY_TOKENS = (
 
 _SECRET_VALUE_RE = re.compile(
     r"(sk-lf-[A-Za-z0-9_-]+|pk-lf-[A-Za-z0-9_-]+|AIza[0-9A-Za-z_-]{10,}|"
-    r"postgres(?:ql)?(?:\+psycopg)?://[^\s]+|Bearer\s+[A-Za-z0-9._-]+)",
+    r"AKIA[0-9A-Z]{16}|postgres(?:ql)?(?:\+psycopg)?://[^\s]+|"
+    r"Bearer\s+[A-Za-z0-9._-]+|"
+    r"(?:password|secret|api_key|token)\s*[:=]\s*[^\s,;]+)",
     re.IGNORECASE,
 )
+
+
+def _pseudonymize_user_id(user_id: str | None) -> str | None:
+    """Hash user identifiers (e.g., emails) before exporting to Langfuse Cloud."""
+    if not user_id or not user_id.strip():
+        return None
+    digest = sha256(user_id.strip().lower().encode("utf-8")).hexdigest()[:16]
+    return f"u_{digest}"
+
 
 _CLIENT_CACHE: dict[tuple[str, str, str], Langfuse] = {}
 
@@ -284,7 +307,7 @@ def _open_observation(
         with propagate_attributes(
             session_id=str(run_id),
             trace_name=trace_name,
-            user_id=user_id,
+            user_id=_pseudonymize_user_id(user_id),
             tags=tags,
         ):
             yield observation
