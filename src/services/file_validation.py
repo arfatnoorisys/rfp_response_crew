@@ -80,10 +80,9 @@ def validate_zip_archive(
                     raise FileValidationError(
                         f"Uploaded .{fmt} archive contains unsafe path entry."
                     )
-                if (
-                    info.filename.startswith(("/", "\\"))
-                    or ".." in info.filename.replace("\\", "/").split("/")
-                ):
+                if info.filename.startswith(("/", "\\")) or ".." in info.filename.replace(
+                    "\\", "/"
+                ).split("/"):
                     raise FileValidationError(
                         f"Uploaded .{fmt} archive contains unsafe path entry."
                     )
