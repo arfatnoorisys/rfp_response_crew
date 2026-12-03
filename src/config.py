@@ -41,6 +41,13 @@ class Settings(BaseSettings):
     langfuse_host: str | None = Field(default=None)
     secret_key: SecretStr | None = Field(default=None)
 
+    # Phase 4: Document processing, chunking, and multilingual embeddings
+    embedding_model: str = Field(default="gemini-embedding-001")
+    embedding_dimensions: int = Field(default=768, ge=128, le=3072)
+    chunk_size_chars: int = Field(default=1200, ge=200, le=8000)
+    chunk_overlap_chars: int = Field(default=200, ge=0, le=2000)
+    max_upload_size_mb: int = Field(default=50, ge=1, le=250)
+
     @property
     def is_production(self) -> bool:
         """Return True when running in the production environment."""

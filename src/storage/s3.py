@@ -77,6 +77,92 @@ def generated_proposal_key(
     )
 
 
+def tender_document_key(
+    tender_id: UUID | str,
+    filename: str = "original.pdf",
+    *,
+    version: int = 1,
+) -> str:
+    """Build the Phase 4 object key for an uploaded tender PDF."""
+    if version < 1:
+        raise InvalidStorageKeyError("Version must be >= 1.")
+    safe_name = sanitize_filename(filename)
+    if version == 1:
+        return validate_storage_key(f"tenders/{tender_id}/{safe_name}")
+    return validate_storage_key(f"tenders/{tender_id}/v{version}/{safe_name}")
+
+
+def library_proposal_key(
+    document_id: UUID | str,
+    filename: str,
+    *,
+    is_synthetic: bool = False,
+    version: int = 1,
+) -> str:
+    """Build the Phase 4 object key for production or synthetic proposal examples."""
+    if version < 1:
+        raise InvalidStorageKeyError("Version must be >= 1.")
+    tier = "synthetic" if is_synthetic else "production"
+    return validate_storage_key(
+        f"proposal-library/{tier}/{document_id}/v{version}/{sanitize_filename(filename)}"
+    )
+
+
+def noorisys_case_study_key(
+    document_id: UUID | str,
+    filename: str,
+    *,
+    version: int = 1,
+) -> str:
+    """Build the Phase 4 object key for Noorisys public case studies."""
+    if version < 1:
+        raise InvalidStorageKeyError("Version must be >= 1.")
+    return validate_storage_key(
+        f"case-studies/noorisys-public/{document_id}/v{version}/{sanitize_filename(filename)}"
+    )
+
+
+def supporting_document_key(
+    document_id: UUID | str,
+    filename: str,
+    *,
+    classification: str = "production",
+    version: int = 1,
+) -> str:
+    """Build the Phase 4 object key for supporting library documents."""
+    if version < 1:
+        raise InvalidStorageKeyError("Version must be >= 1.")
+    return validate_storage_key(
+        f"supporting-documents/{sanitize_filename(classification)}/{document_id}/v{version}/{sanitize_filename(filename)}"
+    )
+
+
+def business_data_key(
+    kind: Literal["rate-cards", "estimation-templates", "proposal-templates"],
+    version: int,
+    filename: str,
+) -> str:
+    """Build the Phase 4 object key for versioned business configuration artifacts."""
+    if version < 1:
+        raise InvalidStorageKeyError("Version must be >= 1.")
+    return validate_storage_key(f"business-data/{kind}/v{version}/{sanitize_filename(filename)}")
+
+
+def benchmark_key(
+    kind: Literal["answer-keys", "tech-lead-estimates"],
+    document_id: UUID | str,
+    filename: str,
+    *,
+    version: int = 1,
+) -> str:
+    """Build the Phase 4 object key for confidential benchmark evaluation files."""
+    if version < 1:
+        raise InvalidStorageKeyError("Version must be >= 1.")
+    return validate_storage_key(
+        f"validation/{kind}/{document_id}/v{version}/{sanitize_filename(filename)}"
+    )
+
+
 def _create_boto3_s3_client(settings: Settings) -> Any:
     """Create a configured boto3 S3 client from application settings."""
     if not settings.s3_access_key_id or not settings.s3_secret_access_key:
@@ -93,6 +179,16 @@ def _create_boto3_s3_client(settings: Settings) -> Any:
             s3={"addressing_style": "path"},
         ),
     )
+
+
+def _format_boto_error(exc: Exception) -> str:
+    """Extract a safe, concise error code/message from boto3 exceptions without secrets."""
+    if isinstance(exc, ClientError):
+        err = exc.response.get("Error", {})
+        code = err.get("Code", "ClientError")
+        msg = err.get("Message", "")
+        return f"{code}: {msg}".strip(": ")
+    return str(exc) or type(exc).__name__
 
 
 class S3Storage:
@@ -154,7 +250,9 @@ class S3Storage:
         try:
             response = self._client.put_object(**kwargs)
         except (ClientError, BotoCoreError) as exc:
-            raise StorageOperationError(f"Failed to upload object '{safe_key}'.") from exc
+            raise StorageOperationError(
+                f"Failed to upload object '{safe_key}': {_format_boto_error(exc)}"
+            ) from exc
 
         etag = response.get("ETag")
         return StoredObjectInfo(
@@ -173,7 +271,9 @@ class S3Storage:
             response = self._client.get_object(Bucket=self._bucket_name, Key=safe_key)
             return response["Body"].read()
         except (ClientError, BotoCoreError) as exc:
-            raise StorageOperationError(f"Failed to download object '{safe_key}'.") from exc
+            raise StorageOperationError(
+                f"Failed to download object '{safe_key}': {_format_boto_error(exc)}"
+            ) from exc
 
     def exists(self, key: str) -> bool:
         """Return True if the object exists in the bucket."""

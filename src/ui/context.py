@@ -1,0 +1,95 @@
+"""Shared UI dependency helpers with safe error handling and graceful degradation."""
+
+from __future__ import annotations
+
+from collections.abc import Callable
+
+import streamlit as st
+from sqlalchemy.exc import OperationalError, ProgrammingError
+from sqlalchemy.orm import Session
+
+from src.config import Settings, get_settings
+from src.database.session import session_scope
+from src.providers.embeddings import GeminiEmbeddingProvider
+from src.services.document_pipeline import DocumentPipelineService
+from src.services.retrieval import RetrievalService
+from src.storage.s3 import S3Storage
+
+DATE_FORMAT = "DD/MM/YYYY"
+LANGUAGE_OPTIONS: list[str] = ["en", "fr"]
+LANGUAGE_LABELS: dict[str, str] = {"en": "English", "fr": "French"}
+
+
+def format_language(code: str) -> str:
+    """Return human-readable language label while preserving internal codes."""
+    return LANGUAGE_LABELS.get(code, code)
+
+
+@st.cache_resource(max_entries=1)
+def get_cached_settings() -> Settings:
+    """Return cached application Settings."""
+    return get_settings()
+
+
+def format_ui_error(exc: Exception) -> str:
+    """Convert internal exceptions into safe, actionable UI messages without leaking SQL/secrets."""
+    msg = str(exc)
+    lower = msg.lower()
+    if isinstance(exc, ProgrammingError) or "undefinedcolumn" in lower or "undefinedtable" in lower:
+        return (
+            "Database schema is out of date or missing tables/columns. "
+            "Run `uv run alembic upgrade head` and reload."
+        )
+    if isinstance(exc, OperationalError) or "getaddrinfo" in lower or "connection" in lower:
+        return "Could not connect to the database. Verify `DATABASE_URL` and network access."
+    if "nosuchbucket" in lower:
+        return (
+            "S3 bucket does not exist. Create the configured bucket or check "
+            "`S3_BUCKET_NAME` in `.env`."
+        )
+    if "accessdenied" in lower or "invalidaccesskeyid" in lower or "signaturedoesnotmatch" in lower:
+        return "S3 authentication failed. Check `S3_ACCESS_KEY_ID` and `S3_SECRET_ACCESS_KEY`."
+    return msg.splitlines()[0][:300] if msg else type(exc).__name__
+
+
+def run_db_or_stop[T](fn: Callable[[Session], T]) -> T:
+    """Execute a read/write DB callback inside session_scope, stopping cleanly on error."""
+    try:
+        with session_scope() as session:
+            return fn(session)
+    except Exception as exc:
+        st.error(format_ui_error(exc), icon=":material/error:")
+        st.stop()
+
+
+def try_get_storage(settings: Settings | None = None) -> tuple[S3Storage | None, str | None]:
+    """Return (S3Storage, None) or (None, error_message) without exposing credentials."""
+    active = settings or get_cached_settings()
+    try:
+        return S3Storage(active), None
+    except Exception as exc:
+        return None, format_ui_error(exc)
+
+
+def try_get_pipeline(
+    settings: Settings | None = None,
+) -> tuple[DocumentPipelineService | None, str | None]:
+    """Return (DocumentPipelineService, None) or (None, error_message)."""
+    active = settings or get_cached_settings()
+    storage, err = try_get_storage(active)
+    if storage is None:
+        return None, err
+    embedder = GeminiEmbeddingProvider.from_settings(active)
+    return DocumentPipelineService(storage=storage, embedder=embedder, settings=active), None
+
+
+def get_retrieval_service(settings: Settings | None = None) -> RetrievalService:
+    """Return RetrievalService configured from application Settings."""
+    active = settings or get_cached_settings()
+    return RetrievalService(settings=active)
+
+
+def is_database_configured(settings: Settings | None = None) -> bool:
+    """Return True when DATABASE_URL is configured."""
+    active = settings or get_cached_settings()
+    return bool(active.database_url and active.database_url.get_secret_value().strip())

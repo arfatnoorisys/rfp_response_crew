@@ -1,6 +1,7 @@
 """Unit tests for package imports and application bootstrap."""
 
 from pathlib import Path
+from unittest.mock import patch
 
 from streamlit.testing.v1 import AppTest
 
@@ -24,8 +25,9 @@ def test_app_status_bootstrap_without_credentials(default_settings: Settings) ->
     assert status.external_credentials_required is False
 
 
-def test_streamlit_app_renders_without_errors() -> None:
-    """Thin Streamlit launcher runs cleanly and displays foundation status."""
+def test_streamlit_app_renders_without_errors(isolated_env: None) -> None:
+    """Thin Streamlit launcher runs cleanly without external credentials."""
     app_path = Path(__file__).resolve().parents[2] / "app.py"
-    at = AppTest.from_file(app_path).run()
+    with patch("src.ui.context.is_database_configured", return_value=False):
+        at = AppTest.from_file(app_path, default_timeout=10).run()
     assert not at.exception
