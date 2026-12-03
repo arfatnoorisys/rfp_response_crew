@@ -117,6 +117,57 @@ def get_completed_step(
     return session.execute(stmt).scalar_one_or_none()
 
 
+def reserve_run_step(
+    session: Session,
+    *,
+    run_id: UUID,
+    agent_name: str,
+    step_name: str,
+    idempotency_key: str,
+    max_steps: int = 40,
+) -> tuple[RunStep, bool]:
+    """Atomically reserve a RunStep under a Run row lock before a paid call.
+
+    Returns (step, already_completed). Raises ValueError if max_steps would be exceeded.
+    """
+    session.execute(select(Run.id).where(Run.id == run_id).with_for_update())
+
+    existing = session.execute(
+        select(RunStep).where(
+            RunStep.run_id == run_id,
+            RunStep.idempotency_key == idempotency_key,
+        )
+    ).scalar_one_or_none()
+
+    if existing is not None:
+        if existing.status == "completed":
+            return existing, True
+        existing.status = "running"
+        existing.started_at = datetime.now(UTC)
+        existing.attempt_number = (existing.attempt_number or 0) + 1
+        existing.error_message = None
+        session.flush()
+        return existing, False
+
+    step_count = int(
+        session.scalar(select(func.count(RunStep.id)).where(RunStep.run_id == run_id)) or 0
+    )
+    if step_count >= max_steps:
+        raise ValueError(f"Run {run_id} exceeded maximum allowed steps ({max_steps}).")
+
+    step = RunStep(
+        run_id=run_id,
+        agent_name=agent_name,
+        step_name=step_name,
+        status="running",
+        idempotency_key=idempotency_key,
+        started_at=datetime.now(UTC),
+    )
+    session.add(step)
+    session.flush()
+    return step, False
+
+
 def record_step_cost(
     session: Session,
     *,

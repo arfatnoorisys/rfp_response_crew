@@ -133,7 +133,7 @@ Do not introduce Dockerfiles or Docker Compose configuration. Render uses `.pyth
 
 ## 13. Current Implementation Status
 
-- **Active Phase**: Phase 4 (Document Management, Knowledge Library & Retrieval) — *Implemented on `feature/phase-4-knowledge-library`*.
+- **Active Phase**: Phase 5 (Requirements Analyst & Minimal Deterministic Supervisor) — *Implemented on `feature/phase-5-requirements-analyst`*.
 - **Implemented**:
   - **Phase 1**: Repository structure (`src/`), Python 3.12 + `uv` environment, `.env` / `.env.example` + Pydantic Settings, minimal Streamlit bootstrap (`app.py` -> `src/ui/app.py`), `pytest` suite, Ruff config, GitHub Actions CI, and official engineering skills.
   - **Phase 2**: Neon PostgreSQL + `pgvector` (`vector` extension enabled), SQLAlchemy 2.x engine/session lifecycle (`src/database/`), Alembic migration infrastructure (`alembic/`), application tables, official `langgraph-checkpoint-postgres` (`PostgresSaver`) persistence with strict Msgpack deserialization, and `boto3` S3-compatible storage client (`src/storage/`).

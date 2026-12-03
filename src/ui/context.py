@@ -25,6 +25,39 @@ def format_language(code: str) -> str:
     return LANGUAGE_LABELS.get(code, code)
 
 
+def require_production_auth(
+    settings: Settings | None = None,
+    *,
+    resource_label: str = "this area",
+) -> str | None:
+    """Enforce fail-closed OIDC authentication in production while preserving dev mode."""
+    active = settings or get_cached_settings()
+    user_obj = getattr(st, "user", None)
+    user_logged_in = getattr(user_obj, "is_logged_in", None)
+
+    if user_logged_in is False:
+        st.info(f"Sign in to access {resource_label}.")
+        if hasattr(st, "login"):
+            st.button("Sign in", on_click=st.login, type="primary")
+        st.stop()
+        return None
+
+    if active.is_production and user_logged_in is not True:
+        st.error(
+            f"{resource_label} requires authentication in production. "
+            "Configure Streamlit OIDC before enabling access.",
+            icon=":material/lock:",
+        )
+        st.stop()
+        return None
+
+    if user_logged_in is True:
+        return (
+            getattr(user_obj, "email", None) or getattr(user_obj, "name", None) or "authenticated"
+        )
+    return None
+
+
 @st.cache_resource(max_entries=1)
 def get_cached_settings() -> Settings:
     """Return cached application Settings."""

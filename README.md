@@ -4,10 +4,10 @@ Multi-agent AI system for **Noorisys** that transforms government, banking, and 
 
 ## Current Implementation Status
 
-**Phase 4 — Document Management, Knowledge Library & Retrieval (Active)**
+**Phase 5 — Requirements Analyst & Minimal Deterministic Supervisor (Implemented on `feature/phase-5-requirements-analyst`)**
 
-- Implemented: `src/` modular-monolith layout, Python 3.12 + `uv` environment, typed Pydantic Settings (`python-dotenv`), Neon PostgreSQL + `pgvector` + SQLAlchemy 2.x models, Alembic migrations, `langgraph-checkpoint-postgres` persistence, `boto3` S3-compatible storage client, `src/providers/` (Google Gemini + Cloudflare Workers AI + `gemini-embedding-001` multilingual embeddings), Phase 4 document validation/extraction (`pypdf`, `python-docx`, `openpyxl`, CSV, Markdown), heading-aware chunking, pgvector semantic retrieval with strict benchmark/tender isolation, business configuration (`rate_cards`, `estimation_templates`, `proposal_templates`), and the 8-page Streamlit Knowledge Library & Admin workspace.
-- Not yet implemented: Six AI agents, LangGraph workflow graph, Langfuse tracing, and `.docx` export (Phases 5–13).
+- Implemented: `src/` modular-monolith layout, Python 3.12 + `uv` environment, typed Pydantic Settings (`python-dotenv`), Neon PostgreSQL + `pgvector` + SQLAlchemy 2.x models, Alembic migrations, `langgraph-checkpoint-postgres` persistence, `boto3` S3-compatible storage client, `src/providers/` (Google Gemini + Cloudflare Workers AI + `gemini-embedding-001` multilingual embeddings), Phase 4 document validation/extraction/chunking/retrieval/business config, Phase 5 tender PDF service (`src/services/pdf_service.py`), requirement & analysis schemas (`src/schemas/requirement.py`, `src/schemas/analysis_result.py`), bilingual Requirements Analyst (`src/agents/analyst.py`), minimal deterministic Supervisor (`src/agents/supervisor.py`), idempotent requirement persistence (`src/services/requirement_service.py`), isolated benchmark evaluation (`src/services/benchmark_service.py`), and Streamlit workspace (`src/ui/pages/`).
+- Not yet implemented: Researcher, Estimator, Writer, Compliance Reviewer agents, Human Checkpoints 1 & 2, Langfuse tracing, and `.docx` export (Phases 6–13).
 
 ## Technology Stack
 

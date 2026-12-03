@@ -14,6 +14,7 @@ from src.ui.context import (
     format_ui_error,
     get_cached_settings,
     is_database_configured,
+    require_production_auth,
     run_db_or_stop,
     try_get_pipeline,
 )
@@ -26,19 +27,7 @@ st.warning(
 )
 
 settings = get_cached_settings()
-user_logged_in = getattr(getattr(st, "user", None), "is_logged_in", None)
-if user_logged_in is False:
-    st.info("Sign in to access confidential benchmark datasets.")
-    if hasattr(st, "login"):
-        st.button("Sign in", on_click=st.login, type="primary")
-    st.stop()
-elif settings.is_production and user_logged_in is not True:
-    st.error(
-        "Benchmark Management requires authentication in production. Configure Streamlit OIDC "
-        "before enabling access.",
-        icon=":material/lock:",
-    )
-    st.stop()
+require_production_auth(settings, resource_label="Benchmark Management")
 
 if not is_database_configured(settings):
     st.warning("Database is not configured (`DATABASE_URL`).", icon=":material/database:")

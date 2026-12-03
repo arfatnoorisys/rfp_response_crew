@@ -45,6 +45,13 @@ def render_app() -> None:
                     icon=":material/search:",
                 ),
             ],
+            "Tender Analysis": [
+                st.Page(
+                    _PAGES_DIR / "tender_analysis.py",
+                    title="Tender requirements analysis",
+                    icon=":material/fact_check:",
+                ),
+            ],
             "Business Configuration": [
                 st.Page(
                     _PAGES_DIR / "rate_cards.py",

@@ -264,12 +264,29 @@ class S3Storage:
             metadata=metadata or {},
         )
 
-    def download_bytes(self, key: str) -> bytes:
-        """Download an object's full byte contents."""
+    def download_bytes(self, key: str, *, max_bytes: int | None = None) -> bytes:
+        """Download an object's byte contents, optionally enforcing ContentLength & stream caps."""
         safe_key = validate_storage_key(key)
         try:
+            if max_bytes is not None:
+                head = self._client.head_object(Bucket=self._bucket_name, Key=safe_key)
+                content_length = head.get("ContentLength")
+                if isinstance(content_length, int) and content_length > max_bytes:
+                    raise StorageOperationError(
+                        f"Object '{safe_key}' exceeds maximum allowed size ({max_bytes} bytes)."
+                    )
             response = self._client.get_object(Bucket=self._bucket_name, Key=safe_key)
-            return response["Body"].read()
+            body = response["Body"]
+            if max_bytes is None:
+                return body.read()
+            data = body.read(max_bytes + 1)
+            if len(data) > max_bytes:
+                raise StorageOperationError(
+                    f"Object '{safe_key}' exceeded maximum allowed size ({max_bytes} bytes)."
+                )
+            return data
+        except StorageOperationError:
+            raise
         except (ClientError, BotoCoreError) as exc:
             raise StorageOperationError(
                 f"Failed to download object '{safe_key}': {_format_boto_error(exc)}"
