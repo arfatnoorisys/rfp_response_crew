@@ -72,14 +72,17 @@ def save_analysis_result(
     return persisted
 
 
-def get_latest_run_for_tender(session: Session, tender_id: UUID) -> Run | None:
+def get_latest_run_for_tender(
+    session: Session,
+    tender_id: UUID,
+    *,
+    created_by: str | None = None,
+) -> Run | None:
     """Return the most recent Run associated with a tender document, if any."""
-    stmt = (
-        select(Run)
-        .where(Run.tender_document_id == tender_id)
-        .order_by(Run.created_at.desc())
-        .limit(1)
-    )
+    stmt = select(Run).where(Run.tender_document_id == tender_id)
+    if created_by:
+        stmt = stmt.where(Run.created_by == created_by)
+    stmt = stmt.order_by(Run.created_at.desc()).limit(1)
     return session.scalars(stmt).first()
 
 

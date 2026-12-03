@@ -244,7 +244,8 @@ class DocumentPipelineService:
         if cached_extraction is not None:
             self._process_document(session, doc, cached_extraction=cached_extraction)
         else:
-            raw_bytes = self._storage.download_bytes(doc.storage_key)
+            max_bytes = self._settings.max_upload_size_mb * 1024 * 1024
+            raw_bytes = self._storage.download_bytes(doc.storage_key, max_bytes=max_bytes)
             self._process_document(session, doc, raw_bytes=raw_bytes)
         return doc
 
@@ -253,7 +254,10 @@ class DocumentPipelineService:
         doc = session.get(LibraryDocument, document_id)
         if doc is None:
             raise DocumentNotFoundError(f"Document '{document_id}' not found.")
-        return doc.original_filename, self._storage.download_bytes(doc.storage_key)
+        max_bytes = self._settings.max_upload_size_mb * 1024 * 1024
+        return doc.original_filename, self._storage.download_bytes(
+            doc.storage_key, max_bytes=max_bytes
+        )
 
     def set_approval_status(
         self,

@@ -35,7 +35,7 @@ def render_page() -> None:
     )
 
     settings = get_cached_settings()
-    require_production_auth(settings, resource_label="Tender Requirements Analysis")
+    auth_actor = require_production_auth(settings, resource_label="Tender Requirements Analysis")
     if not is_database_configured(settings):
         st.warning("Database is not configured (`DATABASE_URL`).", icon=":material/database:")
         st.stop()
@@ -61,7 +61,7 @@ def render_page() -> None:
 
     latest_run, latest_reqs, latest_result = run_db_or_stop(
         lambda s: (
-            run := get_latest_run_for_tender(s, tender_uuid),
+            run := get_latest_run_for_tender(s, tender_uuid, created_by=auth_actor),
             get_run_requirements(s, run.id) if run is not None else [],
             load_analysis_result(s, run.id) if run is not None else None,
         )
@@ -80,6 +80,7 @@ def render_page() -> None:
                         router=router,
                         tender_document_id=tender_uuid,
                         run_id=latest_run.id if latest_run else None,
+                        actor=auth_actor,
                     )
             msg = (
                 "Reused persisted analysis result (0 new AI calls)."
@@ -129,7 +130,7 @@ def render_page() -> None:
                 icon=":material/security:",
             )
             for sec in latest_result.suspicious_instructions:
-                st.caption(f"Page {sec.source_page}: {sec.explanation}")
+                st.text(f"Page {sec.source_page}: {sec.explanation}")
 
         if latest_result.contradictions:
             with st.expander(
@@ -137,9 +138,9 @@ def render_page() -> None:
                 expanded=True,
             ):
                 for c in latest_result.contradictions:
-                    st.markdown(
-                        f"- **{c.requirement_id_a}** (p.{c.source_page_a}) vs "
-                        f"**{c.requirement_id_b}** (p.{c.source_page_b}): {c.explanation}"
+                    st.text(
+                        f"- {c.requirement_id_a} (p.{c.source_page_a}) vs "
+                        f"{c.requirement_id_b} (p.{c.source_page_b}): {c.explanation}"
                     )
 
     if latest_reqs:

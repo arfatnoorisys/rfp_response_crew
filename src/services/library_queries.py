@@ -132,9 +132,11 @@ def list_documents(
     if uploaded_after:
         stmt = stmt.where(func.date(LibraryDocument.created_at) >= uploaded_after)
     if search_text and search_text.strip():
-        pattern = f"%{search_text.strip()}%"
+        escaped = search_text.strip().replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+        pattern = f"%{escaped}%"
         stmt = stmt.where(
-            LibraryDocument.title.ilike(pattern) | LibraryDocument.original_filename.ilike(pattern)
+            LibraryDocument.title.ilike(pattern, escape="\\")
+            | LibraryDocument.original_filename.ilike(pattern, escape="\\")
         )
 
     stmt = stmt.order_by(LibraryDocument.created_at.desc()).limit(limit)

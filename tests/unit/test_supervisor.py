@@ -3,12 +3,14 @@
 from __future__ import annotations
 
 import io
+from contextlib import contextmanager
 from decimal import Decimal
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 from uuid import uuid4
 
 import pytest
+from langgraph.checkpoint.memory import MemorySaver
 from pypdf import PdfWriter
 
 from src.agents.analyst import _BatchAnalysisOutput, _BatchRequirementItem
@@ -25,6 +27,19 @@ from src.database.models.run import Run
 from src.database.models.run_step import RunStep
 from src.providers.base import BudgetExceededError, LLMResponse, ProviderResponseError, TokenUsage
 from src.schemas.requirement import RequirementPriority, RequirementType
+
+
+@pytest.fixture(autouse=True)
+def _patch_unit_checkpointer():
+    """Provide an isolated in-memory checkpointer for unit tests without PostgreSQL."""
+    saver = MemorySaver()
+
+    @contextmanager
+    def _fake_open_checkpointer(*args, **kwargs):
+        yield saver
+
+    with patch("src.agents.supervisor.open_checkpointer", side_effect=_fake_open_checkpointer):
+        yield saver
 
 
 def _blank_pdf_bytes(num_pages: int = 1) -> bytes:

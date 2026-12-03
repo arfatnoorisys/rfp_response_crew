@@ -5,7 +5,7 @@ from __future__ import annotations
 import time
 from collections.abc import Callable, Mapping
 from decimal import Decimal
-from typing import Literal
+from typing import Any, Literal
 from uuid import UUID, uuid4
 
 from pydantic import BaseModel
@@ -13,6 +13,11 @@ from sqlalchemy.orm import Session
 
 from src.config import Settings
 from src.database.models.run_step import RunStep
+from src.observability.langfuse_client import (
+    get_langfuse_client,
+    observe_llm_generation,
+    redact_string,
+)
 from src.providers.base import (
     BudgetExceededError,
     LLMProvider,
@@ -78,6 +83,7 @@ class ProviderRouter:
         enable_fallback: bool = False,
         budget_usd: Decimal = DEFAULT_RUN_BUDGET_USD,
         sleep_fn: Callable[[float], None] = time.sleep,
+        langfuse_client: Any = None,
     ) -> None:
         self._providers = dict(providers)
         self._routes = dict(DEFAULT_AGENT_ROUTES)
@@ -89,6 +95,7 @@ class ProviderRouter:
         self._enable_fallback = enable_fallback
         self._budget_usd = budget_usd
         self._sleep_fn = sleep_fn
+        self._langfuse_client = langfuse_client
 
     @classmethod
     def from_settings(
@@ -99,6 +106,7 @@ class ProviderRouter:
         enable_fallback: bool = False,
         max_retries: int = 2,
         budget_usd: Decimal = DEFAULT_RUN_BUDGET_USD,
+        langfuse_client: Any = None,
     ) -> ProviderRouter:
         """Build a ProviderRouter from typed application Settings."""
         gemini_key = settings.google_api_key.get_secret_value() if settings.google_api_key else None
@@ -106,6 +114,9 @@ class ProviderRouter:
             settings.cloudflare_api_token.get_secret_value()
             if settings.cloudflare_api_token
             else None
+        )
+        resolved_langfuse = (
+            langfuse_client if langfuse_client is not None else get_langfuse_client(settings)
         )
         return cls(
             providers={
@@ -119,6 +130,7 @@ class ProviderRouter:
             enable_fallback=enable_fallback,
             max_retries=max_retries,
             budget_usd=budget_usd,
+            langfuse_client=resolved_langfuse,
         )
 
     def get_route(self, agent: str) -> AgentRoute:
@@ -157,55 +169,102 @@ class ProviderRouter:
 
         primary_request = request.model_copy(update={"model": request.model or route.model})
         attempts = 0
-        try:
-            response, attempts = self._execute_with_retries(route.provider, primary_request)
-        except ProviderError as exc:
-            if (
-                exc.retryable
-                and self._enable_fallback
-                and route.fallback_provider is not None
-                and route.fallback_provider in self._providers
-            ):
-                fallback_request = request.model_copy(update={"model": route.fallback_model})
-                try:
-                    response, fb_attempts = self._execute_with_retries(
-                        route.fallback_provider, fallback_request
+        lf_client = self._langfuse_client if run_id is not None else None
+        with observe_llm_generation(
+            lf_client,
+            run_id=run_id or "",
+            agent_name=agent,
+            step_name=step_name or agent,
+            model=primary_request.model,
+            provider=route.provider,
+        ) as lf_gen:
+            try:
+                response, attempts = self._execute_with_retries(route.provider, primary_request)
+            except ProviderError as exc:
+                if (
+                    exc.retryable
+                    and self._enable_fallback
+                    and route.fallback_provider is not None
+                    and route.fallback_provider in self._providers
+                ):
+                    primary_attempts = 1 + self._max_retries
+                    fallback_request = request.model_copy(update={"model": route.fallback_model})
+                    try:
+                        response, fb_attempts = self._execute_with_retries(
+                            route.fallback_provider, fallback_request
+                        )
+                        attempts = primary_attempts + fb_attempts
+                    except ProviderError as fb_exc:
+                        total_attempts = primary_attempts + (
+                            1 + (self._max_retries if fb_exc.retryable else 0)
+                        )
+                        self._update_lf_generation_error(
+                            lf_gen,
+                            fb_exc,
+                            attempts=total_attempts,
+                            provider=route.fallback_provider,
+                        )
+                        self._record_failure(
+                            session=session,
+                            run_id=run_id,
+                            agent=agent,
+                            step_name=step_name,
+                            idempotency_key=effective_key,
+                            provider=route.fallback_provider,
+                            model=route.fallback_model,
+                            attempts=total_attempts,
+                            error_message=str(fb_exc),
+                        )
+                        raise
+                else:
+                    total_attempts = 1 + (self._max_retries if exc.retryable else 0)
+                    self._update_lf_generation_error(
+                        lf_gen,
+                        exc,
+                        attempts=total_attempts,
+                        provider=route.provider,
                     )
-                    attempts += fb_attempts
-                except ProviderError as fb_exc:
                     self._record_failure(
                         session=session,
                         run_id=run_id,
                         agent=agent,
                         step_name=step_name,
                         idempotency_key=effective_key,
-                        provider=route.fallback_provider,
-                        model=route.fallback_model,
-                        attempts=attempts + 1 + self._max_retries,
-                        error_message=str(fb_exc),
+                        provider=route.provider,
+                        model=primary_request.model,
+                        attempts=total_attempts,
+                        error_message=str(exc),
                     )
                     raise
-            else:
-                self._record_failure(
-                    session=session,
-                    run_id=run_id,
-                    agent=agent,
-                    step_name=step_name,
-                    idempotency_key=effective_key,
-                    provider=route.provider,
-                    model=primary_request.model,
-                    attempts=attempts or (1 + (self._max_retries if exc.retryable else 0)),
-                    error_message=str(exc),
-                )
-                raise
 
-        if session is not None and run_id is not None and effective_key:
             cost_usd = calculate_cost_usd(
                 response.provider,
                 response.model,
                 response.usage,
                 pricing=self._pricing,
             )
+            if lf_gen is not None:
+                usage_details: dict[str, int] = {}
+                if response.usage.input_tokens is not None:
+                    usage_details["input"] = response.usage.input_tokens
+                if response.usage.output_tokens is not None:
+                    usage_details["output"] = response.usage.output_tokens
+                if response.usage.total_tokens is not None:
+                    usage_details["total"] = response.usage.total_tokens
+                lf_gen.update(
+                    model=response.model,
+                    usage_details=usage_details or None,
+                    cost_details={"total": float(cost_usd)},
+                    metadata={
+                        "status": "completed",
+                        "provider": response.provider,
+                        "duration_ms": response.duration_ms,
+                        "attempt_number": attempts,
+                        "retry_count": max(0, attempts - 1),
+                    },
+                )
+
+        if session is not None and run_id is not None and effective_key:
             output_payload: dict[str, object] = {"content": response.content}
             if response.structured_output is not None:
                 output_payload["structured_output"] = response.structured_output.model_dump(
@@ -253,6 +312,27 @@ class ProviderRouter:
                     self._sleep_fn(self._retry_backoff_seconds * attempts)
 
     @staticmethod
+    def _update_lf_generation_error(
+        lf_gen: Any,
+        exc: Exception,
+        *,
+        attempts: int,
+        provider: str,
+    ) -> None:
+        if lf_gen is None:
+            return
+        lf_gen.update(
+            level="ERROR",
+            status_message=type(exc).__name__,
+            metadata={
+                "status": "failed",
+                "error_type": type(exc).__name__,
+                "attempt_number": attempts,
+                "provider": provider,
+            },
+        )
+
+    @staticmethod
     def _record_failure(
         *,
         session: Session | None,
@@ -267,6 +347,7 @@ class ProviderRouter:
     ) -> None:
         if session is None or run_id is None or not idempotency_key:
             return
+        sanitized = redact_string(error_message)[:500]
         record_step_cost(
             session,
             run_id=run_id,
@@ -278,7 +359,7 @@ class ProviderRouter:
             model=model,
             cost_usd=Decimal("0"),
             attempt_number=max(1, attempts),
-            error_message=error_message,
+            error_message=sanitized,
         )
 
     @staticmethod

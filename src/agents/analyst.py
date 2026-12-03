@@ -337,11 +337,12 @@ def _reconcile_batch_outputs(
             final_id = f"REQ-{len(requirements) + 1:03d}"
             seen_norm_texts[norm] = len(requirements)
             local_to_final_id[(batch.batch_index, item.local_id)] = final_id
+            valid_item_pages = [p for p in item.source_pages if p in valid_pages]
             req = Requirement(
                 requirement_id=final_id,
                 text=item.text.strip(),
                 source_page=primary_page,
-                source_pages=sorted({primary_page, *item.source_pages}),
+                source_pages=sorted({primary_page, *valid_item_pages}),
                 source_section=item.source_section,
                 source_excerpt=item.source_excerpt,
                 language=detected_lang,

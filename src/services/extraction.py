@@ -71,12 +71,17 @@ def _strip_repeated_edges(pages: list[ExtractedPage]) -> list[ExtractedPage]:
     return cleaned_pages
 
 
-def extract_pdf(document_id: str, data: bytes) -> ExtractionResult:
+def extract_pdf(document_id: str, data: bytes, *, max_pages: int = 500) -> ExtractionResult:
     """Extract PDF page by page with 1-based physical page numbers and scan/empty detection."""
     try:
         reader = PdfReader(io.BytesIO(data))
     except Exception as exc:
         raise ExtractionError(f"Failed to open PDF: {exc}") from exc
+
+    if len(reader.pages) > max_pages:
+        raise ExtractionError(
+            f"PDF exceeds maximum supported page count ({len(reader.pages)} > {max_pages})."
+        )
 
     if len(reader.pages) == 0:
         return ExtractionResult(

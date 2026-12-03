@@ -167,10 +167,13 @@ def _create_boto3_s3_client(settings: Settings) -> Any:
     """Create a configured boto3 S3 client from application settings."""
     if not settings.s3_access_key_id or not settings.s3_secret_access_key:
         raise StorageConfigError("Missing required S3 access credentials.")
+    endpoint = settings.s3_endpoint_url.strip() if settings.s3_endpoint_url else None
+    if settings.is_production and endpoint and not endpoint.lower().startswith("https://"):
+        raise StorageConfigError("S3_ENDPOINT_URL must use https:// in production.")
 
     return boto3.client(
         "s3",
-        endpoint_url=settings.s3_endpoint_url or None,
+        endpoint_url=endpoint,
         aws_access_key_id=settings.s3_access_key_id.get_secret_value(),
         aws_secret_access_key=settings.s3_secret_access_key.get_secret_value(),
         region_name=settings.s3_region or None,

@@ -7,7 +7,7 @@ from decimal import Decimal
 from typing import TYPE_CHECKING, Any
 from uuid import UUID
 
-from sqlalchemy import CheckConstraint, DateTime, ForeignKey, Index, Numeric, String, Text
+from sqlalchemy import CheckConstraint, DateTime, ForeignKey, Index, Integer, Numeric, String, Text
 from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.dialects.postgresql import UUID as PG_UUID
 from sqlalchemy.orm import Mapped, mapped_column, relationship
@@ -28,14 +28,16 @@ class Run(UUIDPrimaryKeyMixin, TimestampMixin, Base):
     __table_args__ = (
         CheckConstraint(
             "status IN ('pending', 'running', 'awaiting_approval', "
-            "'completed', 'failed', 'cancelled')",
+            "'rejected', 'completed', 'failed', 'cancelled')",
             name="valid_status",
         ),
         CheckConstraint("language IN ('en', 'fr')", name="valid_language"),
         CheckConstraint("total_cost_usd >= 0", name="non_negative_cost"),
+        CheckConstraint("requirements_version >= 1", name="positive_requirements_version"),
         Index("ix_runs_created_at", "created_at"),
         Index("ix_runs_status", "status"),
         Index("ix_runs_tender_document_id", "tender_document_id"),
+        Index("ix_runs_langgraph_thread_id", "langgraph_thread_id", unique=True),
     )
 
     name: Mapped[str | None] = mapped_column(String(255), nullable=True)
@@ -44,6 +46,7 @@ class Run(UUIDPrimaryKeyMixin, TimestampMixin, Base):
         ForeignKey("library_documents.id", ondelete="SET NULL"),
         nullable=True,
     )
+    created_by: Mapped[str | None] = mapped_column(String(255), nullable=True)
     status: Mapped[str] = mapped_column(String(32), nullable=False, default="pending")
     language: Mapped[str] = mapped_column(String(8), nullable=False, default="en")
     tender_filename: Mapped[str] = mapped_column(String(512), nullable=False)
@@ -54,6 +57,9 @@ class Run(UUIDPrimaryKeyMixin, TimestampMixin, Base):
         default=Decimal("0"),
     )
     current_step: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    langgraph_thread_id: Mapped[str | None] = mapped_column(String(128), nullable=True)
+    langfuse_trace_id: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    requirements_version: Mapped[int] = mapped_column(Integer, nullable=False, default=1)
     analysis_result: Mapped[dict[str, Any] | None] = mapped_column(JSONB, nullable=True)
     error_message: Mapped[str | None] = mapped_column(Text, nullable=True)
     started_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)

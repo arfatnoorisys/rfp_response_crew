@@ -16,40 +16,41 @@ class _StopCalled(RuntimeError):
 
 
 def test_require_production_auth_fails_closed_in_production() -> None:
-    """Production mode blocks unauthenticated or unverified users."""
-    prod_settings = Settings(_env_file=None, app_env="production")
+    """Production and staging modes block unauthenticated or unverified users."""
+    for env_name in ("production", "staging"):
+        prod_settings = Settings(_env_file=None, app_env=env_name)
 
-    # Case 1: st.user missing / is_logged_in None
-    with (
-        patch.object(ui_context.st, "user", SimpleNamespace(), create=True),
-        patch.object(ui_context.st, "error") as err_mock,
-        patch.object(ui_context.st, "stop", side_effect=_StopCalled),
-    ):
-        with pytest.raises(_StopCalled):
-            ui_context.require_production_auth(prod_settings, resource_label="Tender Analysis")
-        err_mock.assert_called_once()
+        # Case 1: st.user missing / is_logged_in None
+        with (
+            patch.object(ui_context.st, "user", SimpleNamespace(), create=True),
+            patch.object(ui_context.st, "error") as err_mock,
+            patch.object(ui_context.st, "stop", side_effect=_StopCalled),
+        ):
+            with pytest.raises(_StopCalled):
+                ui_context.require_production_auth(prod_settings, resource_label="Tender Analysis")
+            err_mock.assert_called_once()
 
-    # Case 2: is_logged_in is False
-    with (
-        patch.object(ui_context.st, "user", SimpleNamespace(is_logged_in=False), create=True),
-        patch.object(ui_context.st, "info") as info_mock,
-        patch.object(ui_context.st, "stop", side_effect=_StopCalled),
-    ):
-        with pytest.raises(_StopCalled):
-            ui_context.require_production_auth(prod_settings, resource_label="Tender Analysis")
-        info_mock.assert_called_once()
+        # Case 2: is_logged_in is False
+        with (
+            patch.object(ui_context.st, "user", SimpleNamespace(is_logged_in=False), create=True),
+            patch.object(ui_context.st, "info") as info_mock,
+            patch.object(ui_context.st, "stop", side_effect=_StopCalled),
+        ):
+            with pytest.raises(_StopCalled):
+                ui_context.require_production_auth(prod_settings, resource_label="Tender Analysis")
+            info_mock.assert_called_once()
 
-    # Case 3: is_logged_in is True -> allowed
-    with patch.object(
-        ui_context.st,
-        "user",
-        SimpleNamespace(is_logged_in=True, email="analyst@noorisys.com"),
-        create=True,
-    ):
-        identity = ui_context.require_production_auth(
-            prod_settings, resource_label="Tender Analysis"
-        )
-        assert identity == "analyst@noorisys.com"
+        # Case 3: is_logged_in is True -> allowed
+        with patch.object(
+            ui_context.st,
+            "user",
+            SimpleNamespace(is_logged_in=True, email="analyst@noorisys.com"),
+            create=True,
+        ):
+            identity = ui_context.require_production_auth(
+                prod_settings, resource_label="Tender Analysis"
+            )
+            assert identity == "analyst@noorisys.com"
 
 
 def test_require_production_auth_preserves_development_mode() -> None:

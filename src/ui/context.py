@@ -10,6 +10,7 @@ from sqlalchemy.orm import Session
 
 from src.config import Settings, get_settings
 from src.database.session import session_scope
+from src.observability.langfuse_client import redact_string
 from src.providers.embeddings import GeminiEmbeddingProvider
 from src.services.document_pipeline import DocumentPipelineService
 from src.services.retrieval import RetrievalService
@@ -42,9 +43,9 @@ def require_production_auth(
         st.stop()
         return None
 
-    if active.is_production and user_logged_in is not True:
+    if active.app_env in {"staging", "production"} and user_logged_in is not True:
         st.error(
-            f"{resource_label} requires authentication in production. "
+            f"{resource_label} requires authentication in {active.app_env}. "
             "Configure Streamlit OIDC before enabling access.",
             icon=":material/lock:",
         )
@@ -82,7 +83,11 @@ def format_ui_error(exc: Exception) -> str:
         )
     if "accessdenied" in lower or "invalidaccesskeyid" in lower or "signaturedoesnotmatch" in lower:
         return "S3 authentication failed. Check `S3_ACCESS_KEY_ID` and `S3_SECRET_ACCESS_KEY`."
-    return msg.splitlines()[0][:300] if msg else type(exc).__name__
+    settings = get_cached_settings()
+    if settings.app_env in {"staging", "production"}:
+        return f"Unexpected error ({type(exc).__name__})."
+    sanitized = redact_string(msg.splitlines()[0][:300]) if msg else type(exc).__name__
+    return sanitized
 
 
 def run_db_or_stop[T](fn: Callable[[Session], T]) -> T:

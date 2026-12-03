@@ -7,6 +7,7 @@ from pathlib import Path
 import streamlit as st
 
 from src.main import get_app_status
+from src.ui.context import get_cached_settings, require_production_auth
 
 _PAGES_DIR = Path(__file__).resolve().parent / "pages"
 
@@ -51,6 +52,11 @@ def render_app() -> None:
                     title="Tender requirements analysis",
                     icon=":material/fact_check:",
                 ),
+                st.Page(
+                    _PAGES_DIR / "checkpoint_1.py",
+                    title="Checkpoint 1: Compliance matrix review",
+                    icon=":material/verified_user:",
+                ),
             ],
             "Business Configuration": [
                 st.Page(
@@ -81,5 +87,6 @@ def render_app() -> None:
     )
 
     st.sidebar.caption(f"{status.app_name} · v{status.version} ({status.environment})")
+    require_production_auth(get_cached_settings(), resource_label=status.app_name)
     st.title(page.title, icon=page.icon)
     page.run()

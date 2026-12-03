@@ -38,6 +38,7 @@ class Settings(BaseSettings):
     s3_region: str | None = Field(default=None)
     langfuse_public_key: str | None = Field(default=None)
     langfuse_secret_key: SecretStr | None = Field(default=None)
+    langfuse_base_url: str | None = Field(default=None)
     langfuse_host: str | None = Field(default=None)
     secret_key: SecretStr | None = Field(default=None)
 
@@ -52,6 +53,14 @@ class Settings(BaseSettings):
     def is_production(self) -> bool:
         """Return True when running in the production environment."""
         return self.app_env == "production"
+
+    @property
+    def effective_langfuse_base_url(self) -> str | None:
+        """Return configured Langfuse base URL (LANGFUSE_BASE_URL or LANGFUSE_HOST)."""
+        for candidate in (self.langfuse_base_url, self.langfuse_host):
+            if candidate and candidate.strip():
+                return candidate.strip().rstrip("/")
+        return None
 
 
 def get_settings(*, load_dotenv_file: bool = True) -> Settings:
