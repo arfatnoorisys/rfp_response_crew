@@ -43,7 +43,7 @@ def require_production_auth(
         st.stop()
         return None
 
-    if active.app_env in {"staging", "production"} and user_logged_in is not True:
+    if active.app_env != "development" and user_logged_in is not True:
         st.error(
             f"{resource_label} requires authentication in {active.app_env}. "
             "Configure Streamlit OIDC before enabling access.",
@@ -53,9 +53,21 @@ def require_production_auth(
         return None
 
     if user_logged_in is True:
-        return (
-            getattr(user_obj, "email", None) or getattr(user_obj, "name", None) or "authenticated"
+        identity = (
+            getattr(user_obj, "email", None)
+            or getattr(user_obj, "sub", None)
+            or getattr(user_obj, "name", None)
         )
+        if identity and str(identity).strip():
+            return str(identity).strip()
+        if active.app_env != "development":
+            st.error(
+                f"{resource_label} requires a verified user claim (email, sub, or name).",
+                icon=":material/lock:",
+            )
+            st.stop()
+            return None
+        return "dev-authenticated"
     return None
 
 

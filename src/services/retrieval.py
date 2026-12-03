@@ -2,13 +2,19 @@
 
 from __future__ import annotations
 
+import time
+from uuid import UUID
+
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from src.config import Settings, get_settings
+from src.database.models.evidence_item import EvidenceItem as EvidenceItemORM
 from src.database.models.library_chunk import LibraryChunk
 from src.database.models.library_document import LibraryDocument
+from src.database.models.run import Run
 from src.providers.embeddings import EmbeddingProvider, GeminiEmbeddingProvider
+from src.schemas.evidence import ResearchResult
 from src.schemas.knowledge import (
     RETRIEVAL_ELIGIBLE_CATEGORIES,
     RETRIEVAL_ELIGIBLE_CLASSIFICATIONS,
@@ -29,10 +35,10 @@ class RetrievalService:
         self._settings = settings or get_settings()
         self._embedder = embedder or GeminiEmbeddingProvider.from_settings(self._settings)
 
-    def search(
+    def _search_with_vector(
         self,
         session: Session,
-        query: str,
+        query_vector: list[float],
         *,
         language: LanguageCode | None = None,
         categories: list[str] | None = None,
@@ -41,14 +47,6 @@ class RetrievalService:
         approved_only: bool = True,
         top_k: int = 5,
     ) -> list[RetrievedPassage]:
-        """Search indexed chunks while excluding benchmarks, tenders, and archived documents."""
-        cleaned_query = query.strip()
-        if not cleaned_query:
-            return []
-        if not include_production and not include_synthetic:
-            return []
-
-        query_vector = self._embedder.embed_query(cleaned_query)
         distance_expr = LibraryChunk.embedding.cosine_distance(query_vector)
 
         allowed_classifications: list[str] = []
@@ -73,10 +71,7 @@ class RetrievalService:
         )
 
         if approved_only:
-            stmt = stmt.where(
-                (LibraryDocument.approval_status == "approved")
-                | (LibraryDocument.data_classification == "synthetic_test_data")
-            )
+            stmt = stmt.where(LibraryDocument.approval_status == "approved")
 
         if language is not None:
             stmt = stmt.where(LibraryDocument.language == language)
@@ -111,3 +106,159 @@ class RetrievalService:
                 )
             )
         return results
+
+    def search(
+        self,
+        session: Session,
+        query: str,
+        *,
+        language: LanguageCode | None = None,
+        categories: list[str] | None = None,
+        include_production: bool = True,
+        include_synthetic: bool = False,
+        approved_only: bool = True,
+        top_k: int = 5,
+    ) -> list[RetrievedPassage]:
+        """Search indexed chunks while excluding benchmarks, tenders, and archived documents."""
+        cleaned_query = query.strip()
+        if not cleaned_query:
+            return []
+        if not include_production and not include_synthetic:
+            return []
+
+        query_vector = self._embedder.embed_query(cleaned_query)
+        return self._search_with_vector(
+            session,
+            query_vector,
+            language=language,
+            categories=categories,
+            include_production=include_production,
+            include_synthetic=include_synthetic,
+            approved_only=approved_only,
+            top_k=top_k,
+        )
+
+    def search_many(
+        self,
+        session: Session,
+        queries: list[str],
+        *,
+        language: LanguageCode | None = None,
+        categories: list[str] | None = None,
+        include_production: bool = True,
+        include_synthetic: bool = True,
+        approved_only: bool = True,
+        top_k_per_query: int = 4,
+        min_similarity: float = 0.35,
+    ) -> tuple[list[RetrievedPassage], int]:
+        """Batch-embed multiple targeted queries and return deduplicated passages + duration_ms."""
+        cleaned = [q.strip() for q in queries if q and q.strip()]
+        if not cleaned or (not include_production and not include_synthetic):
+            return [], 0
+
+        t0 = time.perf_counter()
+        vectors = [self._embedder.embed_query(q) for q in cleaned]
+
+        best_by_chunk: dict[UUID, RetrievedPassage] = {}
+        for vec in vectors:
+            passages = self._search_with_vector(
+                session,
+                vec,
+                language=language,
+                categories=categories,
+                include_production=include_production,
+                include_synthetic=include_synthetic,
+                approved_only=approved_only,
+                top_k=top_k_per_query,
+            )
+            for p in passages:
+                if p.similarity_score < min_similarity:
+                    continue
+                existing = best_by_chunk.get(p.chunk_id)
+                if existing is None or p.similarity_score > existing.similarity_score:
+                    best_by_chunk[p.chunk_id] = p
+
+        deduped = sorted(
+            best_by_chunk.values(),
+            key=lambda item: item.similarity_score,
+            reverse=True,
+        )
+        duration_ms = int((time.perf_counter() - t0) * 1000)
+        return deduped, duration_ms
+
+
+def format_source_location(passage: RetrievedPassage) -> str:
+    """Build an honest source location string without fabricating page numbers."""
+    if passage.page_start is not None:
+        if passage.page_end is not None and passage.page_end != passage.page_start:
+            base = f"Pages {passage.page_start}-{passage.page_end}"
+        else:
+            base = f"Page {passage.page_start}"
+        if passage.section_heading:
+            return f"{base} · {passage.section_heading}"
+        return base
+    if passage.section_heading:
+        return f"Section: {passage.section_heading}"
+    return "Document chunk"
+
+
+def save_research_result(
+    session: Session,
+    *,
+    run_id: UUID,
+    result: ResearchResult,
+) -> list[EvidenceItemORM]:
+    """Persist validated Researcher output and normalized EvidenceItem rows idempotently."""
+    run = session.get(Run, run_id)
+    if run is None:
+        raise ValueError(f"Run {run_id} does not exist.")
+
+    bound = result.model_copy(update={"run_id": run_id})
+    run.research_result = bound.model_dump(mode="json")
+
+    existing_rows = list(
+        session.scalars(select(EvidenceItemORM).where(EvidenceItemORM.run_id == run_id)).all()
+    )
+    by_eid = {row.evidence_id: row for row in existing_rows}
+    incoming_ids = {item.evidence_id for item in bound.evidence_items}
+
+    for eid, row in by_eid.items():
+        if eid not in incoming_ids:
+            session.delete(row)
+
+    persisted: list[EvidenceItemORM] = []
+    for item in bound.evidence_items:
+        row = by_eid.get(item.evidence_id)
+        if row is None:
+            row = EvidenceItemORM(run_id=run_id, evidence_id=item.evidence_id)
+            session.add(row)
+        row.requirements_version = item.requirements_version
+        row.related_requirement_ids = list(item.related_requirement_ids)
+        row.source_document_id = item.source_document_id
+        row.source_chunk_id = item.source_chunk_id
+        row.source_document_title = item.source_document_title
+        row.source_document_type = item.source_document_type
+        row.data_classification = item.data_classification
+        row.original_language = item.original_language
+        row.exact_excerpt = item.exact_excerpt
+        row.page_start = item.page_start
+        row.page_end = item.page_end
+        row.section_heading = item.section_heading
+        row.source_location = item.source_location
+        row.proposal_section = item.proposal_section
+        row.relevance_score = item.relevance_score
+        row.retrieval_method = item.retrieval_method
+        row.supporting_explanation = item.supporting_explanation
+        row.verification_status = item.verification_status
+        persisted.append(row)
+
+    session.flush()
+    return persisted
+
+
+def load_research_result(session: Session, run_id: UUID) -> ResearchResult | None:
+    """Load and validate the persisted ResearchResult JSONB for a run, if present."""
+    run = session.get(Run, run_id)
+    if run is None or not run.research_result:
+        return None
+    return ResearchResult.model_validate(run.research_result)

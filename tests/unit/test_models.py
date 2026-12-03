@@ -36,6 +36,8 @@ def test_all_application_tables_registered() -> None:
         "rate_cards",
         "estimation_templates",
         "proposal_templates",
+        "evidence_items",
+        "estimates",
     }
     assert set(Base.metadata.tables.keys()) == expected_tables
 

@@ -151,6 +151,7 @@ class ProviderRouter:
         step_name: str | None = None,
         idempotency_key: str | None = None,
         session: Session | None = None,
+        lock_budget_check: bool = True,
     ) -> LLMResponse:
         """Execute an LLM request for an agent with retries, fallback, and cost tracking."""
         route = self.get_route(agent)
@@ -165,7 +166,12 @@ class ProviderRouter:
             else:
                 # Always persist cost/failure when tracking a run, even without caller key.
                 effective_key = f"{agent}:{uuid4()}"
-            check_run_budget(session, run_id, budget_usd=self._budget_usd)
+            check_run_budget(
+                session,
+                run_id,
+                budget_usd=self._budget_usd,
+                lock_row=lock_budget_check,
+            )
 
         primary_request = request.model_copy(update={"model": request.model or route.model})
         attempts = 0

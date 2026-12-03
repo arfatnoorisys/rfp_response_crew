@@ -91,10 +91,12 @@ def check_run_budget(
     run_id: UUID,
     *,
     budget_usd: Decimal = DEFAULT_RUN_BUDGET_USD,
+    lock_row: bool = True,
 ) -> Decimal:
     """Return remaining USD budget for a run, raising BudgetExceededError if exhausted."""
-    # Lock the Run row to serialize concurrent budget checks for the same run.
-    session.execute(select(Run.id).where(Run.id == run_id).with_for_update())
+    if lock_row:
+        # Lock the Run row to serialize concurrent budget checks for the same run.
+        session.execute(select(Run.id).where(Run.id == run_id).with_for_update())
     spent = get_run_total_cost(session, run_id)
     if spent >= budget_usd:
         raise BudgetExceededError(

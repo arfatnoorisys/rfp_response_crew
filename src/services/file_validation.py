@@ -74,6 +74,18 @@ def validate_zip_archive(
                 )
             total_uncompressed = 0
             for info in infos:
+                if info.filename.startswith(("/", "\\")) or ".." in info.filename.replace(
+                    "\\", "/"
+                ).split("/"):
+                    raise FileValidationError(
+                        f"Uploaded .{fmt} archive contains unsafe path entry."
+                    )
+                if info.filename.startswith(("/", "\\")) or ".." in info.filename.replace(
+                    "\\", "/"
+                ).split("/"):
+                    raise FileValidationError(
+                        f"Uploaded .{fmt} archive contains unsafe path entry."
+                    )
                 if info.file_size < 0 or info.compress_size < 0:
                     raise FileValidationError(f"Uploaded .{fmt} archive has invalid entry sizes.")
                 if info.file_size > max_bytes:

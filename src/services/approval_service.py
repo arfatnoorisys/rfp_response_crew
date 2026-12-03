@@ -399,3 +399,41 @@ def verify_checkpoint_1_approval(
             f"but current requirements are v{current_version}."
         )
     return approval
+
+
+def load_approved_run_context(
+    session: Session,
+    *,
+    run_id: UUID,
+    expected_requirements_version: int | None = None,
+    actor: str | None = None,
+) -> tuple[Run, int, list[RequirementORM]]:
+    """Verify Checkpoint 1 approval, version alignment, and return (run, version, requirements)."""
+    approval = verify_checkpoint_1_approval(session, run_id=run_id, actor=actor)
+    run = session.get(Run, run_id)
+    if run is None:
+        raise ApprovalRequiredError(f"Run {run_id} was not found.")
+    current_version = run.requirements_version or 1
+    if (
+        expected_requirements_version is not None
+        and expected_requirements_version != current_version
+    ):
+        raise ApprovalConflictError(
+            f"Requirements version mismatch: expected v{expected_requirements_version}, "
+            f"current is v{current_version}."
+        )
+    if approval.requirements_version != current_version:
+        raise ApprovalConflictError(
+            f"Approval version v{approval.requirements_version} does not match "
+            f"current requirements v{current_version}."
+        )
+    requirements = list(
+        session.scalars(
+            select(RequirementORM)
+            .where(RequirementORM.run_id == run_id)
+            .order_by(RequirementORM.requirement_id.asc())
+        ).all()
+    )
+    if not requirements:
+        raise ApprovalValidationError(f"Run {run_id} has no approved requirements.")
+    return run, current_version, requirements
