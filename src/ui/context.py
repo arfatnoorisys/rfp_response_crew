@@ -42,6 +42,13 @@ def format_ui_error(exc: Exception) -> str:
         )
     if isinstance(exc, OperationalError) or "getaddrinfo" in lower or "connection" in lower:
         return "Could not connect to the database. Verify `DATABASE_URL` and network access."
+    if "nosuchbucket" in lower:
+        return (
+            "S3 bucket does not exist. Create the configured bucket or check "
+            "`S3_BUCKET_NAME` in `.env`."
+        )
+    if "accessdenied" in lower or "invalidaccesskeyid" in lower or "signaturedoesnotmatch" in lower:
+        return "S3 authentication failed. Check `S3_ACCESS_KEY_ID` and `S3_SECRET_ACCESS_KEY`."
     return msg.splitlines()[0][:300] if msg else type(exc).__name__
 
 

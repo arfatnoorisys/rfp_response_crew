@@ -93,14 +93,15 @@ with st.container(border=True):
                         language=tender_lang_map.get(tender_uuid, "en"),  # type: ignore[arg-type]
                         associated_tender_id=tender_uuid,
                     )
-                    with session_scope() as session:
-                        doc = pipeline.upload_and_process(
-                            session,
-                            filename=file_obj.name,
-                            data=file_obj.getvalue(),
-                            metadata=payload,
-                            mime_type=file_obj.type,
-                        )
+                    with st.spinner("Uploading and storing benchmark dataset..."):
+                        with session_scope() as session:
+                            doc = pipeline.upload_and_process(
+                                session,
+                                filename=file_obj.name,
+                                data=file_obj.getvalue(),
+                                metadata=payload,
+                                mime_type=file_obj.type,
+                            )
                     st.success(
                         f"Stored confidential benchmark **{doc.title}** (isolated from search)."
                     )
@@ -159,5 +160,5 @@ if benchmarks:
                         st.caption(f"Download unavailable: {format_ui_error(exc)}")
             with st.expander("Preview extracted benchmark text", expanded=False):
                 pages = (b_doc.extraction_metadata or {}).get("pages", [])
-                for p in pages[:10]:
-                    st.text(p.get("text", "")[:2000])
+                for p in pages[:25]:
+                    st.text(p.get("text", "") or "[Empty page]")

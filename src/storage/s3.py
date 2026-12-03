@@ -181,6 +181,16 @@ def _create_boto3_s3_client(settings: Settings) -> Any:
     )
 
 
+def _format_boto_error(exc: Exception) -> str:
+    """Extract a safe, concise error code/message from boto3 exceptions without secrets."""
+    if isinstance(exc, ClientError):
+        err = exc.response.get("Error", {})
+        code = err.get("Code", "ClientError")
+        msg = err.get("Message", "")
+        return f"{code}: {msg}".strip(": ")
+    return str(exc) or type(exc).__name__
+
+
 class S3Storage:
     """Thin, typed wrapper around boto3 S3-compatible object operations."""
 
@@ -240,7 +250,9 @@ class S3Storage:
         try:
             response = self._client.put_object(**kwargs)
         except (ClientError, BotoCoreError) as exc:
-            raise StorageOperationError(f"Failed to upload object '{safe_key}'.") from exc
+            raise StorageOperationError(
+                f"Failed to upload object '{safe_key}': {_format_boto_error(exc)}"
+            ) from exc
 
         etag = response.get("ETag")
         return StoredObjectInfo(
@@ -259,7 +271,9 @@ class S3Storage:
             response = self._client.get_object(Bucket=self._bucket_name, Key=safe_key)
             return response["Body"].read()
         except (ClientError, BotoCoreError) as exc:
-            raise StorageOperationError(f"Failed to download object '{safe_key}'.") from exc
+            raise StorageOperationError(
+                f"Failed to download object '{safe_key}': {_format_boto_error(exc)}"
+            ) from exc
 
     def exists(self, key: str) -> bool:
         """Return True if the object exists in the bucket."""

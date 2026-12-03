@@ -128,43 +128,66 @@ if submitted:
                 "en",
             )
 
-        for file_obj in files_list:
-            try:
-                payload = build_upload_metadata(
-                    workflow_name,
-                    filename=file_obj.name,
-                    file_count=len(files_list),
-                    optional_title=optional_title,
-                    language=effective_lang,
-                    source_url=source_url,
-                    client_or_project_name=client_or_project,
-                    industry=industry,
-                    description=description,
-                    associated_tender_id=associated_tender_id,
+        success_count = 0
+        error_count = 0
+        with st.status(f"Processing {len(files_list)} file(s)...", expanded=True) as status_box:
+            progress = st.progress(0, text="Starting upload...")
+            for idx, file_obj in enumerate(files_list, start=1):
+                progress.progress(
+                    (idx - 1) / len(files_list),
+                    text=f"Uploading and indexing {file_obj.name} ({idx}/{len(files_list)})...",
                 )
-                with session_scope() as session:
-                    doc = pipeline.upload_and_process(
-                        session,
+                try:
+                    payload = build_upload_metadata(
+                        workflow_name,
                         filename=file_obj.name,
-                        data=file_obj.getvalue(),
-                        metadata=payload,
-                        mime_type=file_obj.type,
+                        file_count=len(files_list),
+                        optional_title=optional_title,
+                        language=effective_lang,
+                        source_url=source_url,
+                        client_or_project_name=client_or_project,
+                        industry=industry,
+                        description=description,
+                        associated_tender_id=associated_tender_id,
                     )
-                    status = doc.ingestion_status
-                    err = doc.processing_error
-                    doc_title = doc.title
+                    with session_scope() as session:
+                        doc = pipeline.upload_and_process(
+                            session,
+                            filename=file_obj.name,
+                            data=file_obj.getvalue(),
+                            metadata=payload,
+                            mime_type=file_obj.type,
+                        )
+                        status = doc.ingestion_status
+                        err = doc.processing_error
+                        doc_title = doc.title
 
-                if status == "indexed":
-                    st.success(f"Uploaded and indexed **{doc_title}** (`{status}`).")
-                elif status == "needs_review":
-                    st.warning(
-                        f"Uploaded **{doc_title}** — requires manual review: {err or 'check pages'}"
-                    )
-                else:
+                    if status == "indexed":
+                        success_count += 1
+                        st.success(f"Uploaded and indexed **{doc_title}** (`{status}`).")
+                    elif status == "needs_review":
+                        success_count += 1
+                        st.warning(
+                            f"Uploaded **{doc_title}** — requires manual review: "
+                            f"{err or 'check pages'}"
+                        )
+                    else:
+                        error_count += 1
+                        st.error(
+                            f"Uploaded **{doc_title}**, but processing status is `{status}`: {err}"
+                        )
+                except (FileValidationError, DuplicateDocumentError, ValueError) as exc:
+                    error_count += 1
+                    st.error(f"**{file_obj.name}**: {exc}")
+                except Exception as exc:
+                    error_count += 1
                     st.error(
-                        f"Uploaded **{doc_title}**, but processing status is `{status}`: {err}"
+                        f"Unexpected error uploading **{file_obj.name}**: {format_ui_error(exc)}"
                     )
-            except (FileValidationError, DuplicateDocumentError, ValueError) as exc:
-                st.error(f"**{file_obj.name}**: {exc}")
-            except Exception as exc:
-                st.error(f"Unexpected error uploading **{file_obj.name}**: {format_ui_error(exc)}")
+                progress.progress(idx / len(files_list))
+
+            final_state = "error" if error_count and not success_count else "complete"
+            status_box.update(
+                label=f"Finished: {success_count} succeeded, {error_count} failed.",
+                state=final_state,
+            )

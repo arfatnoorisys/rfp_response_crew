@@ -115,8 +115,9 @@ if selected_id_str:
                 st.error(f"Storage unavailable: {storage_err}")
             else:
                 try:
-                    with session_scope() as session:
-                        pipeline.reprocess_document(session, selected_id)
+                    with st.spinner("Reprocessing and indexing document..."):
+                        with session_scope() as session:
+                            pipeline.reprocess_document(session, selected_id)
                     st.rerun()
                 except Exception as exc:
                     st.error(format_ui_error(exc))
@@ -135,10 +136,11 @@ if selected_id_str:
                 )
             elif b5.button("Prepare download", key=f"prep_dl_{selected_id}", width="stretch"):
                 try:
-                    with session_scope() as session:
-                        st.session_state[dl_cache_key] = pipeline.download_original(
-                            session, selected_id
-                        )
+                    with st.spinner("Fetching file from storage..."):
+                        with session_scope() as session:
+                            st.session_state[dl_cache_key] = pipeline.download_original(
+                                session, selected_id
+                            )
                     st.rerun()
                 except Exception as exc:
                     b5.caption(f"Download unavailable: {format_ui_error(exc)}")
@@ -151,7 +153,7 @@ if selected_id_str:
         if pages:
             for p in pages[:25]:
                 st.markdown(f"**Page {p.get('page_number')}** (`{p.get('status')}`)")
-                st.text(p.get("text", "")[:2000] or "[Empty page]")
+                st.text(p.get("text", "") or "[Empty page]")
         else:
             st.info("No extracted content recorded yet.")
 
@@ -171,14 +173,15 @@ if selected_id_str:
                 st.error(f"Storage unavailable: {storage_err}")
             else:
                 try:
-                    with session_scope() as session:
-                        new_doc = pipeline.upload_new_version(
-                            session,
-                            selected_id,
-                            filename=new_file.name,
-                            data=new_file.getvalue(),
-                            mime_type=new_file.type,
-                        )
+                    with st.spinner("Uploading and indexing new version..."):
+                        with session_scope() as session:
+                            new_doc = pipeline.upload_new_version(
+                                session,
+                                selected_id,
+                                filename=new_file.name,
+                                data=new_file.getvalue(),
+                                mime_type=new_file.type,
+                            )
                     st.success(
                         f"Uploaded version {new_doc.version} (`{new_doc.ingestion_status}`)."
                     )

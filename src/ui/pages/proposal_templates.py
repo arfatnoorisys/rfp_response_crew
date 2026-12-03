@@ -71,7 +71,7 @@ if templates:
             if tmpl.original_filename:
                 st.caption(f"Source file: `{tmpl.original_filename}`")
             if tmpl.preview_text:
-                st.text(tmpl.preview_text[:1500])
+                st.text(tmpl.preview_text)
             if not tmpl.is_active:
                 if st.button("Activate", key=f"activate_prop_{tmpl.id}"):
                     try:

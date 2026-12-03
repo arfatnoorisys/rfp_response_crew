@@ -253,3 +253,6 @@ def test_format_ui_error_sanitizes_sql_and_connection_errors() -> None:
     op_err = OperationalError("SELECT 1", {}, Exception("getaddrinfo failed"))
     assert "DATABASE_URL" in format_ui_error(op_err)
     assert "SELECT 1" not in format_ui_error(op_err)
+
+    bucket_err = RuntimeError("Failed to upload object 'k': NoSuchBucket: missing")
+    assert "S3 bucket does not exist" in format_ui_error(bucket_err)

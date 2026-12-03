@@ -74,17 +74,18 @@ if run_search:
     else:
         service = get_retrieval_service(settings)
         try:
-            with session_scope() as session:
-                results = service.search(
-                    session,
-                    query,
-                    language=None if lang_choice == "All" else lang_choice,  # type: ignore[arg-type]
-                    categories=categories,
-                    include_production=include_prod,
-                    include_synthetic=include_synth,
-                    approved_only=False,
-                    top_k=int(top_k),
-                )
+            with st.spinner("Embedding query and searching knowledge library..."):
+                with session_scope() as session:
+                    results = service.search(
+                        session,
+                        query,
+                        language=None if lang_choice == "All" else lang_choice,  # type: ignore[arg-type]
+                        categories=categories,
+                        include_production=include_prod,
+                        include_synthetic=include_synth,
+                        approved_only=False,
+                        top_k=int(top_k),
+                    )
             if not results:
                 st.info("No matching passages found.")
             else:
