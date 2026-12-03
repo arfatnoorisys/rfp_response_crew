@@ -71,7 +71,7 @@ def _strip_repeated_edges(pages: list[ExtractedPage]) -> list[ExtractedPage]:
     return cleaned_pages
 
 
-def _extract_pdf(document_id: str, data: bytes) -> ExtractionResult:
+def extract_pdf(document_id: str, data: bytes) -> ExtractionResult:
     """Extract PDF page by page with 1-based physical page numbers and scan/empty detection."""
     try:
         reader = PdfReader(io.BytesIO(data))
@@ -324,7 +324,7 @@ def extract_document(
 ) -> ExtractionResult:
     """Dispatch extraction by validated file format, preserving page references."""
     if file_format == "pdf":
-        return _extract_pdf(document_id, data)
+        return extract_pdf(document_id, data)
     if file_format == "docx":
         return _extract_docx(document_id, data)
     if file_format == "csv":

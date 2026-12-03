@@ -4,9 +4,12 @@ from __future__ import annotations
 
 from datetime import datetime
 from decimal import Decimal
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
+from uuid import UUID
 
-from sqlalchemy import CheckConstraint, DateTime, Index, Numeric, String
+from sqlalchemy import CheckConstraint, DateTime, ForeignKey, Index, Numeric, String, Text
+from sqlalchemy.dialects.postgresql import JSONB
+from sqlalchemy.dialects.postgresql import UUID as PG_UUID
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
 from src.database.base import Base, TimestampMixin, UUIDPrimaryKeyMixin
@@ -32,9 +35,15 @@ class Run(UUIDPrimaryKeyMixin, TimestampMixin, Base):
         CheckConstraint("total_cost_usd >= 0", name="non_negative_cost"),
         Index("ix_runs_created_at", "created_at"),
         Index("ix_runs_status", "status"),
+        Index("ix_runs_tender_document_id", "tender_document_id"),
     )
 
     name: Mapped[str | None] = mapped_column(String(255), nullable=True)
+    tender_document_id: Mapped[UUID | None] = mapped_column(
+        PG_UUID(as_uuid=True),
+        ForeignKey("library_documents.id", ondelete="SET NULL"),
+        nullable=True,
+    )
     status: Mapped[str] = mapped_column(String(32), nullable=False, default="pending")
     language: Mapped[str] = mapped_column(String(8), nullable=False, default="en")
     tender_filename: Mapped[str] = mapped_column(String(512), nullable=False)
@@ -45,6 +54,8 @@ class Run(UUIDPrimaryKeyMixin, TimestampMixin, Base):
         default=Decimal("0"),
     )
     current_step: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    analysis_result: Mapped[dict[str, Any] | None] = mapped_column(JSONB, nullable=True)
+    error_message: Mapped[str | None] = mapped_column(Text, nullable=True)
     started_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     completed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
 

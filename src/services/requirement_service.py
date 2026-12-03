@@ -1,0 +1,104 @@
+"""Idempotent persistence and retrieval for tender requirements and analysis results."""
+
+from __future__ import annotations
+
+from uuid import UUID
+
+from sqlalchemy import select
+from sqlalchemy.orm import Session
+
+from src.database.models.requirement import Requirement as RequirementORM
+from src.database.models.run import Run
+from src.schemas.analysis_result import TenderAnalysisResult
+from src.schemas.requirement import Requirement
+
+
+def _apply_requirement_fields(row: RequirementORM, req: Requirement) -> None:
+    """Copy validated Requirement schema fields onto a RequirementORM row."""
+    row.text = req.text
+    row.source_page = req.source_page
+    row.source_pages = list(req.source_pages)
+    row.source_section = req.source_section
+    row.source_excerpt = req.source_excerpt
+    row.language = req.language
+    row.requirement_type = req.requirement_type.value
+    row.confidence = req.confidence
+    row.is_explicit = req.is_explicit
+    row.clarification_required = req.clarification_required
+    row.related_requirement_ids = list(req.related_requirement_ids)
+    row.priority = req.priority.value
+    row.category = req.category
+    row.status = req.status.value
+    row.notes = req.notes
+
+
+def save_analysis_result(
+    session: Session,
+    *,
+    run_id: UUID,
+    result: TenderAnalysisResult,
+) -> list[RequirementORM]:
+    """Persist a validated TenderAnalysisResult and its requirements idempotently for a run."""
+    run = session.get(Run, run_id)
+    if run is None:
+        raise ValueError(f"Run {run_id} does not exist.")
+
+    bound_result = result.model_copy(update={"run_id": run_id})
+    run.tender_document_id = bound_result.tender_document_id
+    run.language = bound_result.detected_language
+    run.analysis_result = bound_result.model_dump(mode="json")
+
+    existing_rows = list(
+        session.scalars(select(RequirementORM).where(RequirementORM.run_id == run_id)).all()
+    )
+    existing_by_req_id = {row.requirement_id: row for row in existing_rows}
+    incoming_ids = {req.requirement_id for req in bound_result.requirements}
+
+    # Remove stale rows if re-analyzing with a different requirement ID set.
+    for req_id, row in existing_by_req_id.items():
+        if req_id not in incoming_ids:
+            session.delete(row)
+
+    persisted: list[RequirementORM] = []
+    for req in bound_result.requirements:
+        row = existing_by_req_id.get(req.requirement_id)
+        if row is None:
+            row = RequirementORM(run_id=run_id, requirement_id=req.requirement_id)
+            session.add(row)
+        _apply_requirement_fields(row, req)
+        persisted.append(row)
+
+    session.flush()
+    return persisted
+
+
+def get_latest_run_for_tender(session: Session, tender_id: UUID) -> Run | None:
+    """Return the most recent Run associated with a tender document, if any."""
+    stmt = (
+        select(Run)
+        .where(Run.tender_document_id == tender_id)
+        .order_by(Run.created_at.desc())
+        .limit(1)
+    )
+    return session.scalars(stmt).first()
+
+
+def get_run_requirements(session: Session, run_id: UUID) -> list[RequirementORM]:
+    """Return all requirements persisted for a specific run, ordered by page and ID."""
+    stmt = (
+        select(RequirementORM)
+        .where(RequirementORM.run_id == run_id)
+        .order_by(
+            RequirementORM.source_page.asc().nulls_last(),
+            RequirementORM.requirement_id.asc(),
+        )
+    )
+    return list(session.scalars(stmt).all())
+
+
+def load_analysis_result(session: Session, run_id: UUID) -> TenderAnalysisResult | None:
+    """Load and validate the persisted TenderAnalysisResult JSONB for a run, if present."""
+    run = session.get(Run, run_id)
+    if run is None or not run.analysis_result:
+        return None
+    return TenderAnalysisResult.model_validate(run.analysis_result)
