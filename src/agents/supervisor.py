@@ -18,6 +18,7 @@ from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
 from src.agents.analyst import ANALYST_PROMPT_VERSION, analyze_tender_pages
+from src.agents.compliance_reviewer import ComplianceReviewerError
 from src.agents.estimator import ESTIMATOR_VERSION, EstimatorError, run_estimator
 from src.agents.researcher import RESEARCHER_VERSION, ResearcherError, run_researcher
 from src.agents.writer import WriterError
@@ -49,14 +50,21 @@ from src.providers.cost_tracker import (
 )
 from src.providers.router import ProviderRouter
 from src.schemas.analysis_result import TenderAnalysisResult
+from src.schemas.compliance import ComplianceReview
 from src.schemas.estimate import EstimateResult
 from src.schemas.evidence import ResearchResult
 from src.schemas.proposal import ProposalDraft
+from src.schemas.proposal_approval import ProposalExportRecord
 from src.services.approval_service import (
     ApprovalRequiredError,
     authorize_run_actor,
     get_checkpoint_1_approval,
     verify_checkpoint_1_approval,
+)
+from src.services.compliance_service import (
+    ComplianceServiceError,
+    load_compliance_review,
+    review_latest_proposal_draft,
 )
 from src.services.estimation_service import (
     EstimatorConfigError,
@@ -71,12 +79,25 @@ from src.services.pdf_service import (
     TenderPDFExtraction,
     load_and_extract_tender_pdf,
 )
+from src.services.proposal_approval_service import (
+    ELIGIBLE_REVIEW_STATUSES,
+    approve_checkpoint_2,
+    get_active_proposal_approval,
+    reject_checkpoint_2,
+    verify_checkpoint_2_approval,
+)
+from src.services.proposal_export_service import (
+    ProposalExportError,
+    export_approved_proposal,
+    list_proposal_exports,
+)
 from src.services.proposal_service import (
     ProposalPrerequisiteError,
     build_writer_input,
     compute_writer_idempotency_key,
     generate_proposal_draft,
     load_proposal_draft,
+    resolve_tender_title,
     resolve_writer_step_key,
 )
 from src.services.requirement_service import load_analysis_result, save_analysis_result
@@ -123,6 +144,9 @@ def _sanitize_run_error(exc: Exception) -> str:
             ResearcherError,
             WriterError,
             ProposalPrerequisiteError,
+            ComplianceReviewerError,
+            ComplianceServiceError,
+            ProposalExportError,
         ),
     ):
         return redact_string(str(exc))[:500]
@@ -188,6 +212,38 @@ class Phase9WriterOutcome:
     draft: ProposalDraft | None
     total_cost_usd: Decimal
     reused_draft: bool = False
+
+
+@dataclass(frozen=True, slots=True)
+class Phase10ReviewOutcome:
+    """Result returned after Phase 10 Compliance Reviewer (and optional correction loop)."""
+
+    run_id: UUID
+    thread_id: str
+    trace_id: str
+    review_status: str
+    review_error: str | None
+    review: ComplianceReview | None
+    draft: ProposalDraft | None
+    correction_cycles: int
+    total_cost_usd: Decimal
+    is_paused_at_checkpoint_2: bool = False
+
+
+@dataclass(frozen=True, slots=True)
+class Checkpoint2ResumeOutcome:
+    """Result returned after resuming Checkpoint 2 and optional DOCX export."""
+
+    run_id: UUID
+    thread_id: str
+    trace_id: str
+    decision: Literal["approved", "rejected"]
+    status: str
+    current_step: str | None
+    proposal_version: int
+    review_version: int
+    export_record: ProposalExportRecord | None = None
+    reused_export: bool = False
 
 
 def compute_research_idempotency_key(
@@ -284,6 +340,31 @@ def _ensure_run_correlation_ids(run: Run) -> tuple[str, str]:
     return run.langgraph_thread_id, run.langfuse_trace_id
 
 
+def _make_detached_run_ref(
+    run: Run,
+    *,
+    thread_id: str,
+    trace_id: str,
+    language: str | None = None,
+    requirements_version: int | None = None,
+) -> Run:
+    """Create a detached Run reference for graph node closures across sessions."""
+    return Run(
+        id=run.id,
+        tender_document_id=run.tender_document_id,
+        created_by=run.created_by,
+        status=run.status,
+        language=language or run.language,
+        tender_filename=run.tender_filename,
+        tender_storage_key=run.tender_storage_key,
+        requirements_version=(
+            requirements_version if requirements_version is not None else run.requirements_version
+        ),
+        langgraph_thread_id=thread_id,
+        langfuse_trace_id=trace_id,
+    )
+
+
 def _build_workflow_for_run(
     session: Session | None,
     *,
@@ -303,6 +384,8 @@ def _build_workflow_for_run(
     run_downstream_after_approval: bool = False,
     run_writer_after_join: bool = False,
     force_regenerate_writer: bool = False,
+    run_compliance_after_writer: bool = False,
+    force_review: bool = False,
     branch_tracker: dict[str, bool] | None = None,
 ) -> Any:
     """Build the single unified LangGraph StateGraph bound to this run and checkpointer."""
@@ -622,6 +705,35 @@ def _build_workflow_for_run(
     else:
         interrupt_before = None
 
+    compliance_reviewer_node = None
+    verify_cp2_node = None
+    on_cp2_approved_node = None
+    on_cp2_rejected_node = None
+    docx_export_node = None
+
+    if run_compliance_after_writer and router is not None:
+        compliance_reviewer_node = _build_compliance_reviewer_node(
+            run_id=run.id,
+            actor=actor,
+            session_factory=session_factory,
+            router=router,
+            budget_usd=budget_usd,
+            max_steps=max_steps,
+            langfuse_client=langfuse_client,
+            force_review=force_review,
+            branch_tracker=tracker,
+        )
+        verify_cp2_node, on_cp2_approved_node, on_cp2_rejected_node, docx_export_node = (
+            _build_checkpoint_2_nodes(
+                run_id=run.id,
+                actor=actor,
+                storage=storage,
+                session_factory=session_factory,
+                langfuse_client=langfuse_client,
+                branch_tracker=tracker,
+            )
+        )
+
     return build_rfp_workflow_graph(
         analyze_and_persist_node=analyze_and_persist_node,
         verify_resume_node=verify_resume_node,
@@ -631,6 +743,11 @@ def _build_workflow_for_run(
         estimator_node=estimator_node,
         join_node=join_node,
         writer_node=writer_node,
+        compliance_reviewer_node=compliance_reviewer_node,
+        verify_checkpoint_2_resume_node=verify_cp2_node,
+        on_checkpoint_2_approved_node=on_cp2_approved_node,
+        on_checkpoint_2_rejected_node=on_cp2_rejected_node,
+        docx_export_node=docx_export_node,
         checkpointer=checkpointer,
         interrupt_before=interrupt_before,
     )
@@ -1513,6 +1630,9 @@ def _build_writer_node(
         req_ver = int(
             state.get("approved_requirements_version") or state.get("requirements_version") or 1
         )
+        is_correction = state.get("review_status") == "failed"
+        next_cycle = int(state.get("correction_cycle") or 0) + 1 if is_correction else 0
+        effective_force = force_regenerate or is_correction
         writer_key = f"writer:v{req_ver}:unresolved"
         try:
             with session_factory() as prep_s:
@@ -1522,6 +1642,24 @@ def _build_writer_node(
                     actor=actor,
                     expected_requirements_version=req_ver,
                 )
+                if is_correction:
+                    prev_review = load_compliance_review(prep_s, run_id)
+                    prev_draft = load_proposal_draft(prep_s, run_id)
+                    if prev_review is not None and prev_review.correction_requests:
+                        w_input = w_input.model_copy(
+                            update={
+                                "correction_cycle": next_cycle,
+                                "correction_instructions": [
+                                    c.model_dump(mode="json")
+                                    for c in prev_review.correction_requests
+                                ],
+                                "previous_sections": (
+                                    {s.section_key: s.content for s in prev_draft.sections}
+                                    if prev_draft is not None
+                                    else {}
+                                ),
+                            }
+                        )
                 base_key = compute_writer_idempotency_key(
                     run_id=run_id,
                     requirements_version=w_input.requirements_version,
@@ -1532,9 +1670,9 @@ def _build_writer_node(
                     prep_s,
                     run_id=run_id,
                     idempotency_key=base_key,
-                    force_regenerate=force_regenerate,
+                    force_regenerate=effective_force,
                 )
-                if not force_regenerate:
+                if not effective_force:
                     existing_draft = load_proposal_draft(prep_s, run_id)
                     completed_step = get_completed_step(prep_s, run_id, writer_key)
                     if (
@@ -1555,6 +1693,7 @@ def _build_writer_node(
                             "writer_error": None,
                             "draft_version": existing_draft.version,
                             "draft_section_count": len(existing_draft.sections),
+                            "correction_cycle": next_cycle,
                             "workflow_stage": "phase_9_completed",
                             "workflow_status": "phase_9_completed",
                         }
@@ -1600,7 +1739,7 @@ def _build_writer_node(
                         router=router,
                         actor=actor,
                         expected_requirements_version=req_ver,
-                        force_regenerate=force_regenerate,
+                        force_regenerate=effective_force,
                         lock_budget_check=False,
                         prevalidated_input=w_input,
                     )
@@ -1647,6 +1786,7 @@ def _build_writer_node(
                     "writer_error": None,
                     "draft_version": draft.version,
                     "draft_section_count": len(draft.sections),
+                    "correction_cycle": next_cycle,
                     "workflow_stage": "phase_9_completed",
                     "workflow_status": "phase_9_completed",
                 }
@@ -1817,6 +1957,468 @@ def run_phase9_writer(
     )
 
 
+def _build_compliance_reviewer_node(
+    *,
+    run_id: UUID,
+    actor: str | None,
+    session_factory: Callable[[], AbstractContextManager[Session]],
+    router: ProviderRouter,
+    budget_usd: Decimal,
+    max_steps: int,
+    langfuse_client: Any,
+    force_review: bool,
+    branch_tracker: dict[str, bool],
+) -> Callable[[RFPWorkflowState], dict[str, Any]]:
+    """Build the session-safe LangGraph node for Phase 10 Compliance Reviewer."""
+
+    def compliance_reviewer_node(state: RFPWorkflowState) -> dict[str, Any]:
+        cycle = int(state.get("correction_cycle") or 0)
+        review_key = f"compliance_reviewer:c{cycle}:unresolved"
+        try:
+            with session_factory() as prep_s:
+                draft = load_proposal_draft(prep_s, run_id)
+                if draft is None:
+                    raise ComplianceServiceError(f"No proposal draft found for run {run_id}.")
+                req_ver = draft.requirements_version
+                review_key = f"compliance_reviewer:p{draft.version}:req{req_ver}:c{cycle}"
+                run = prep_s.get(Run, run_id)
+                if run is None:
+                    raise SupervisorError(f"Run {run_id} was not found.")
+                run.review_status = "running"
+                run.review_error = None
+                run.current_step = "compliance_reviewer"
+                check_run_budget(prep_s, run_id, budget_usd=budget_usd, lock_row=True)
+                try:
+                    reserve_run_step(
+                        prep_s,
+                        run_id=run_id,
+                        agent_name="compliance_reviewer",
+                        step_name="compliance_reviewer_audit",
+                        idempotency_key=review_key,
+                        max_steps=max_steps,
+                    )
+                except ValueError as exc:
+                    raise MaxStepsExceededError(str(exc)) from exc
+                prep_s.flush()
+
+            with observe_run_stage(
+                langfuse_client,
+                run_id=run_id,
+                name="compliance_reviewer_node",
+                as_type="agent",
+                trace_name=f"rfp_run:{run_id}",
+                user_id=actor,
+                metadata={
+                    "agent": "compliance_reviewer",
+                    "workflow_stage": "compliance_review",
+                    "correction_cycle": cycle,
+                },
+            ) as rev_obs:
+                with session_factory() as exec_s:
+                    review, reused = review_latest_proposal_draft(
+                        exec_s,
+                        run_id=run_id,
+                        router=router,
+                        actor=actor,
+                        correction_cycle=cycle,
+                        force_review=force_review,
+                        lock_budget_check=False,
+                    )
+                    if reused:
+                        branch_tracker["reused_review"] = True
+                    if get_completed_step(exec_s, run_id, review_key) is None:
+                        record_step_cost(
+                            exec_s,
+                            run_id=run_id,
+                            agent_name="compliance_reviewer",
+                            step_name="compliance_reviewer_audit",
+                            idempotency_key=review_key,
+                            status="completed",
+                            cost_usd=Decimal("0"),
+                            output_data={
+                                "review_version": review.review_version,
+                                "overall_status": review.overall_status,
+                                "correction_cycle": cycle,
+                            },
+                        )
+                    run = exec_s.get(Run, run_id)
+                    if run is not None:
+                        if review.overall_status in ELIGIBLE_REVIEW_STATUSES:
+                            run.status = "awaiting_approval"
+                            run.current_step = "checkpoint_2_pending"
+                        else:
+                            run.current_step = "writer_correction_required"
+                    exec_s.flush()
+
+                if rev_obs is not None:
+                    rev_obs.update(
+                        metadata={
+                            "review_status": review.overall_status,
+                            "review_version": review.review_version,
+                            "proposal_version": review.proposal_version,
+                            "correction_cycle": cycle,
+                            "critical_gaps_count": len(review.critical_gaps),
+                            "warnings_count": len(review.warnings),
+                            "correction_requests_count": len(review.correction_requests),
+                        }
+                    )
+                return {
+                    "review_status": review.overall_status,
+                    "review_error": None,
+                    "review_version": review.review_version,
+                    "correction_cycle": cycle,
+                    "draft_version": review.proposal_version,
+                    "workflow_stage": (
+                        "checkpoint_2" if review.overall_status != "failed" else "writer_correction"
+                    ),
+                }
+        except Exception as exc:
+            _LOGGER.warning(
+                "Compliance Reviewer node failed for run %s (%s).", run_id, type(exc).__name__
+            )
+            safe_err = _sanitize_run_error(exc)
+            r_status = (
+                "retry_required" if isinstance(exc, ProviderError) and exc.retryable else "failed"
+            )
+            try:
+                with session_factory() as err_s:
+                    if get_completed_step(err_s, run_id, review_key) is None:
+                        record_step_cost(
+                            err_s,
+                            run_id=run_id,
+                            agent_name="compliance_reviewer",
+                            step_name="compliance_reviewer_audit",
+                            idempotency_key=review_key,
+                            status="failed",
+                            cost_usd=Decimal("0"),
+                            error_message=safe_err,
+                        )
+                    run = err_s.get(Run, run_id)
+                    if run is not None:
+                        run.review_status = r_status
+                        run.review_error = safe_err
+                        run.current_step = "review_failed"
+                        run.error_message = safe_err
+                        err_s.flush()
+            except Exception:
+                _LOGGER.exception("Failed persisting Compliance Reviewer error for run %s", run_id)
+            return {
+                "review_status": "error",
+                "review_error": safe_err,
+                "workflow_stage": "review_failed",
+            }
+
+    return compliance_reviewer_node
+
+
+def _build_checkpoint_2_nodes(
+    *,
+    run_id: UUID,
+    actor: str | None,
+    storage: S3Storage | None,
+    session_factory: Callable[[], AbstractContextManager[Session]],
+    langfuse_client: Any,
+    branch_tracker: dict[str, bool],
+):
+    """Build Checkpoint 2 verify/approve/reject and deterministic DOCX export nodes."""
+
+    def verify_cp2_resume_node(state: RFPWorkflowState, resume_payload: Any) -> dict[str, Any]:
+        if not isinstance(resume_payload, dict):
+            raise SupervisorError("Checkpoint 2 resume payload must be a dictionary.")
+        decision = resume_payload.get("decision")
+        resumed_actor = str(resume_payload.get("actor") or actor or "").strip()
+        if decision not in {"approved", "rejected"}:
+            raise SupervisorError(f"Unsupported Checkpoint 2 decision '{decision}'.")
+        with session_factory() as s:
+            run = s.get(Run, run_id)
+            if run is None:
+                raise SupervisorError(f"Run {run_id} was not found.")
+            authorize_run_actor(run, actor=resumed_actor, require_actor=True)
+            if decision == "approved":
+                approval = verify_checkpoint_2_approval(s, run_id=run_id, actor=resumed_actor)
+                return {
+                    "checkpoint_2_decision": "approved",
+                    "checkpoint_2_actor": approval.actor,
+                    "checkpoint_2_proposal_version": approval.proposal_version,
+                    "checkpoint_2_review_version": approval.review_version,
+                    "workflow_stage": "checkpoint_2_approved",
+                }
+            return {
+                "checkpoint_2_decision": "rejected",
+                "checkpoint_2_actor": resumed_actor,
+                "workflow_stage": "checkpoint_2_rejected",
+            }
+
+    def on_cp2_approved_node(state: RFPWorkflowState) -> dict[str, Any]:
+        with session_factory() as s:
+            verify_checkpoint_2_approval(
+                s, run_id=run_id, actor=state.get("checkpoint_2_actor") or actor
+            )
+            run = s.get(Run, run_id)
+            if run is not None:
+                run.status = "running"
+                run.current_step = "checkpoint_2_approved"
+                s.flush()
+        return {"workflow_stage": "checkpoint_2_approved", "workflow_status": "running"}
+
+    def on_cp2_rejected_node(state: RFPWorkflowState) -> dict[str, Any]:
+        with session_factory() as s:
+            run = s.get(Run, run_id)
+            if run is not None:
+                run.status = "rejected"
+                run.current_step = "checkpoint_2_rejected"
+                run.completed_at = run.completed_at or datetime.now(UTC)
+                s.flush()
+        return {
+            "export_status": "blocked",
+            "workflow_stage": "checkpoint_2_rejected",
+            "workflow_status": "rejected",
+        }
+
+    def docx_export_node(state: RFPWorkflowState) -> dict[str, Any]:
+        if storage is None:
+            raise SupervisorError("DOCX export requires configured S3Storage.")
+        with session_factory() as s:
+            export_rec, reused = export_approved_proposal(
+                s,
+                run_id=run_id,
+                storage=storage,
+                actor=state.get("checkpoint_2_actor") or actor,
+                langfuse_client=langfuse_client,
+            )
+            if reused:
+                branch_tracker["reused_export"] = True
+            return {
+                "export_status": "completed",
+                "export_id": str(export_rec.export_id),
+                "workflow_stage": "proposal_exported",
+                "workflow_status": "completed",
+            }
+
+    return verify_cp2_resume_node, on_cp2_approved_node, on_cp2_rejected_node, docx_export_node
+
+
+def run_phase10_compliance_review(
+    *,
+    run_id: UUID,
+    router: ProviderRouter,
+    retrieval_service: RetrievalService | None = None,
+    actor: str | None = None,
+    session_factory: Callable[[], AbstractContextManager[Session]] = session_scope,
+    budget_usd: Decimal = DEFAULT_RUN_BUDGET_USD,
+    max_steps: int = MAX_RUN_STEPS,
+    settings: Settings | None = None,
+    checkpointer: BaseCheckpointSaver[Any] | None = None,
+    langfuse_client: Any = None,
+    force_review: bool = False,
+) -> Phase10ReviewOutcome:
+    """Execute Phase 10 Compliance Reviewer + bounded correction loop up to Checkpoint 2."""
+    lf_client = langfuse_client if langfuse_client is not None else get_langfuse_client(settings)
+
+    with session_factory() as s:
+        run = s.get(Run, run_id)
+        if run is None:
+            raise SupervisorError(f"Run {run_id} was not found.")
+        draft = load_proposal_draft(s, run_id)
+        if draft is None:
+            raise ComplianceServiceError(
+                f"Cannot run Compliance Reviewer before Writer draft exists for run {run_id}."
+            )
+        thread_id, trace_id = _ensure_run_correlation_ids(run)
+        run_ref = _make_detached_run_ref(run, thread_id=thread_id, trace_id=trace_id)
+
+    tracker: dict[str, bool] = {"reused_review": False}
+    with _checkpointer_context(checkpointer, settings) as active_cp:
+        graph = _build_workflow_for_run(
+            None,
+            run=run_ref,
+            tender=None,
+            storage=None,
+            router=router,
+            retrieval_service=retrieval_service,
+            checkpointer=active_cp,
+            budget_usd=budget_usd,
+            max_steps=max_steps,
+            langfuse_client=lf_client,
+            actor=actor,
+            session_factory=session_factory,
+            run_downstream_after_approval=True,
+            run_writer_after_join=True,
+            run_compliance_after_writer=True,
+            force_review=force_review,
+            branch_tracker=tracker,
+        )
+        config = {"configurable": {"thread_id": thread_id}}
+        snapshot = graph.get_state(config)
+        next_nodes = tuple(snapshot.next) if snapshot and snapshot.next else ()
+
+        if "compliance_reviewer" in next_nodes:
+            graph.invoke(None, config)
+        elif "human_checkpoint_2" not in next_nodes:
+            review_seed: RFPWorkflowState = {
+                "run_id": str(run_id),
+                "thread_id": thread_id,
+                "language": run_ref.language,
+                "requirements_version": run_ref.requirements_version or 1,
+                "approved_requirements_version": run_ref.requirements_version or 1,
+                "checkpoint_1_decision": "approved",
+                "parallel_execution_status": "completed",
+                "writer_status": "completed",
+                "draft_version": draft.version,
+                "draft_section_count": len(draft.sections),
+                "correction_cycle": 0,
+                "workflow_stage": "compliance_reviewer",
+            }
+            graph.update_state(config, review_seed, as_node="writer")
+            graph.invoke(None, config)
+
+        post_snap = graph.get_state(config)
+        post_next = tuple(post_snap.next) if post_snap and post_snap.next else ()
+        paused_cp2 = "human_checkpoint_2" in post_next
+
+    flush_langfuse(lf_client)
+
+    with session_factory() as s:
+        run = s.get(Run, run_id)
+        if run is None:
+            raise SupervisorError(f"Run {run_id} was not found.")
+        review = load_compliance_review(s, run_id)
+        latest_draft = load_proposal_draft(s, run_id)
+        total_cost = get_run_total_cost(s, run_id)
+
+    return Phase10ReviewOutcome(
+        run_id=run_id,
+        thread_id=thread_id,
+        trace_id=trace_id,
+        review_status=run.review_status,
+        review_error=run.review_error,
+        review=review,
+        draft=latest_draft,
+        correction_cycles=run.review_cycles,
+        total_cost_usd=total_cost,
+        is_paused_at_checkpoint_2=paused_cp2,
+    )
+
+
+def resume_checkpoint_2(
+    *,
+    run_id: UUID,
+    decision: Literal["approved", "rejected"],
+    actor: str,
+    comments: str | None = None,
+    reason: str | None = None,
+    expected_proposal_version: int | None = None,
+    expected_review_version: int | None = None,
+    storage: S3Storage,
+    router: ProviderRouter | None = None,
+    retrieval_service: RetrievalService | None = None,
+    session_factory: Callable[[], AbstractContextManager[Session]] = session_scope,
+    settings: Settings | None = None,
+    checkpointer: BaseCheckpointSaver[Any] | None = None,
+    langfuse_client: Any = None,
+) -> Checkpoint2ResumeOutcome:
+    """Authenticate actor, persist Checkpoint 2 decision, resume LangGraph, and export DOCX."""
+    lf_client = langfuse_client if langfuse_client is not None else get_langfuse_client(settings)
+
+    with session_factory() as s:
+        run = s.get(Run, run_id)
+        if run is None:
+            raise SupervisorError(f"Run {run_id} was not found.")
+        authorize_run_actor(run, actor=actor, require_actor=True)
+        thread_id, trace_id = _ensure_run_correlation_ids(run)
+
+        if decision == "approved":
+            approval = approve_checkpoint_2(
+                s,
+                run_id=run_id,
+                actor=actor,
+                comments=comments,
+                expected_proposal_version=expected_proposal_version,
+                expected_review_version=expected_review_version,
+                langfuse_client=lf_client,
+            )
+            p_ver = approval.proposal_version
+            r_ver = approval.review_version
+        else:
+            rejection = reject_checkpoint_2(
+                s,
+                run_id=run_id,
+                actor=actor,
+                reason=reason or comments or "",
+                langfuse_client=lf_client,
+            )
+            p_ver = rejection.proposal_version
+            r_ver = rejection.review_version
+
+        run_ref = _make_detached_run_ref(run, thread_id=thread_id, trace_id=trace_id)
+
+    tracker: dict[str, bool] = {"reused_export": False}
+    with _checkpointer_context(checkpointer, settings) as active_cp:
+        graph = _build_workflow_for_run(
+            None,
+            run=run_ref,
+            tender=None,
+            storage=storage,
+            router=router,
+            retrieval_service=retrieval_service,
+            checkpointer=active_cp,
+            langfuse_client=lf_client,
+            actor=actor,
+            session_factory=session_factory,
+            run_downstream_after_approval=True,
+            run_writer_after_join=True,
+            run_compliance_after_writer=True,
+            branch_tracker=tracker,
+        )
+        config = {"configurable": {"thread_id": thread_id}}
+        snapshot = graph.get_state(config)
+        next_nodes = tuple(snapshot.next) if snapshot and snapshot.next else ()
+
+        if "human_checkpoint_2" in next_nodes:
+            graph.invoke(Command(resume={"decision": decision, "actor": actor}), config)
+        elif decision == "approved":
+            # Ensure export still runs via graph if thread was pre-seeded
+            with session_factory() as s:
+                exports = list_proposal_exports(s, run_id)
+                has_done = any(
+                    e.proposal_version == p_ver
+                    and e.review_version == r_ver
+                    and e.export_status == "completed"
+                    for e in exports
+                )
+            if not has_done:
+                with session_factory() as s:
+                    _, tracker["reused_export"] = export_approved_proposal(
+                        s,
+                        run_id=run_id,
+                        storage=storage,
+                        actor=actor,
+                        langfuse_client=lf_client,
+                    )
+
+    flush_langfuse(lf_client)
+
+    with session_factory() as s:
+        run = s.get(Run, run_id)
+        if run is None:
+            raise SupervisorError(f"Run {run_id} was not found.")
+        exports = list_proposal_exports(s, run_id)
+        latest_export = exports[0] if exports else None
+
+    return Checkpoint2ResumeOutcome(
+        run_id=run_id,
+        thread_id=thread_id,
+        trace_id=trace_id,
+        decision=decision,
+        status=run.status,
+        current_step=run.current_step,
+        proposal_version=p_ver,
+        review_version=r_ver,
+        export_record=latest_export if decision == "approved" else None,
+        reused_export=tracker["reused_export"],
+    )
+
+
 NodeStatus = Literal[
     "waiting",
     "running",
@@ -1870,6 +2472,7 @@ class WorkflowSnapshot:
     language: str = "en"
     started_at: datetime | None = None
     remaining_budget_usd: Decimal = DEFAULT_RUN_BUDGET_USD
+    is_paused_at_checkpoint_2: bool = False
 
 
 def _summarize_steps(
@@ -1959,8 +2562,11 @@ def get_workflow_snapshot(
         settings=settings,
         checkpointer=checkpointer,
     )
-    is_paused_cp1 = has_interrupt or (
-        "human_checkpoint_1" in graph_next or run.status == "awaiting_approval"
+    is_paused_cp2 = "human_checkpoint_2" in graph_next or (
+        run.current_step == "checkpoint_2_pending" and run.status == "awaiting_approval"
+    )
+    is_paused_cp1 = not is_paused_cp2 and (
+        has_interrupt or "human_checkpoint_1" in graph_next or run.status == "awaiting_approval"
     )
 
     # 1. Requirements Analyst node
@@ -2156,19 +2762,9 @@ def get_workflow_snapshot(
             error_summary=getattr(run, "writer_error", None),
             cost_usd=w_cost,
         ),
-        "compliance_reviewer": NodeExecutionSnapshot(
-            node_id="compliance_reviewer",
-            label="Compliance Reviewer (Phase 10)",
-            agent_name="compliance_reviewer",
-            status="not_implemented",
-            output_summary="Future phase — not yet implemented.",
-        ),
-        "checkpoint_2": NodeExecutionSnapshot(
-            node_id="checkpoint_2",
-            label="Checkpoint 2 & Export (Phase 11)",
-            agent_name="supervisor",
-            status="not_implemented",
-            output_summary="Future phase — not yet implemented.",
+        "compliance_reviewer": _build_compliance_node_snapshot(run, steps),
+        "checkpoint_2": _build_checkpoint_2_node_snapshot(
+            session, run, is_paused_cp2=is_paused_cp2
         ),
     }
 
@@ -2177,11 +2773,7 @@ def get_workflow_snapshot(
         end_ref = run.completed_at or datetime.now(UTC)
         total_duration_ms = max(0, int((end_ref - run.started_at).total_seconds() * 1000))
 
-    tender_name = run.name or run.tender_filename
-    if run.tender_document_id is not None:
-        tender_doc = session.get(LibraryDocument, run.tender_document_id)
-        if tender_doc is not None and tender_doc.title:
-            tender_name = tender_doc.title
+    tender_name = resolve_tender_title(session, run)
     remaining_budget = max(Decimal("0"), budget_usd - total_cost)
 
     workflow_stage = run.current_step or run.status
@@ -2207,4 +2799,78 @@ def get_workflow_snapshot(
         language=run.language or "en",
         started_at=run.started_at,
         remaining_budget_usd=remaining_budget,
+        is_paused_at_checkpoint_2=is_paused_cp2,
+    )
+
+
+def _build_compliance_node_snapshot(run: Run, steps: list[RunStep]) -> NodeExecutionSnapshot:
+    c_start, c_end, c_dur, c_retry, c_cost = _summarize_steps(steps, ("compliance_reviewer",))
+    r_raw = run.review_status or "pending"
+    has_rev = run.compliance_review is not None
+    if r_raw in ELIGIBLE_REVIEW_STATUSES and has_rev:
+        c_status: NodeStatus = "completed"
+        rev_data = run.compliance_review or {}
+        c_summary: str | None = (
+            f"Review v{rev_data.get('review_version', 1)}: "
+            f"{r_raw.replace('_', ' ')} (cycle {run.review_cycles})."
+        )
+    elif r_raw in {"running", "failed", "retry_required"}:
+        c_status = r_raw  # type: ignore[assignment]
+        c_summary = None
+    else:
+        c_status = "waiting"
+        c_summary = None
+    return NodeExecutionSnapshot(
+        node_id="compliance_reviewer",
+        label="Compliance Reviewer",
+        agent_name="compliance_reviewer",
+        status=c_status,
+        started_at=c_start,
+        completed_at=c_end,
+        duration_ms=c_dur,
+        retry_count=c_retry,
+        output_summary=c_summary,
+        error_summary=run.review_error,
+        cost_usd=c_cost,
+    )
+
+
+def _build_checkpoint_2_node_snapshot(
+    session: Session,
+    run: Run,
+    *,
+    is_paused_cp2: bool,
+) -> NodeExecutionSnapshot:
+    cp2_approval = get_active_proposal_approval(session, run.id)
+    exports = list_proposal_exports(session, run.id)
+    completed_export = next((e for e in exports if e.export_status == "completed"), None)
+    if cp2_approval is not None and cp2_approval.decision == "rejected":
+        status: NodeStatus = "failed"
+        summary: str | None = "Rejected at Checkpoint 2."
+        err: str | None = cp2_approval.comments or "Proposal rejected."
+    elif completed_export is not None:
+        status = "completed"
+        summary = f"Approved & exported DOCX ({completed_export.filename})."
+        err = None
+    elif cp2_approval is not None and cp2_approval.decision == "approved":
+        status = "completed"
+        summary = f"Approved draft v{cp2_approval.proposal_version}; ready for export."
+        err = None
+    elif is_paused_cp2:
+        status = "paused"
+        summary = "Paused for Checkpoint 2 human approval."
+        err = None
+    else:
+        status = "waiting"
+        summary = None
+        err = None
+    return NodeExecutionSnapshot(
+        node_id="checkpoint_2",
+        label="Checkpoint 2 & Export",
+        agent_name="supervisor",
+        status=status,
+        completed_at=completed_export.exported_at if completed_export else None,
+        output_summary=summary,
+        error_summary=err,
+        cost_usd=Decimal("0"),
     )

@@ -559,7 +559,7 @@ def test_ui_routes_and_live_graph_display_model() -> None:
     assert models["estimator"].status == "retry_required"
     assert models["join_research_and_estimation"].status == "retry_required"
     assert models["writer"].status == "waiting"
-    assert models["compliance_reviewer"].status == "not_implemented"
+    assert models["compliance_reviewer"].status == "waiting"
 
 
 def test_langfuse_trace_url_helper() -> None:

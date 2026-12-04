@@ -38,6 +38,9 @@ def test_all_application_tables_registered() -> None:
         "proposal_templates",
         "evidence_items",
         "estimates",
+        "compliance_reviews",
+        "proposal_approvals",
+        "proposal_exports",
     }
     assert set(Base.metadata.tables.keys()) == expected_tables
 

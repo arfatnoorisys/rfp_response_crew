@@ -104,6 +104,16 @@ def _validate_research_consistency(research: ResearchResult, run_id: UUID, req_v
         )
 
 
+def resolve_tender_title(session: Session, run: Run) -> str:
+    """Return the authoritative tender title from LibraryDocument or Run fallback."""
+    tender_title = run.name or run.tender_filename
+    if run.tender_document_id is not None:
+        doc = session.get(LibraryDocument, run.tender_document_id)
+        if doc is not None and doc.title:
+            tender_title = doc.title
+    return tender_title
+
+
 def build_writer_input(
     session: Session,
     *,
@@ -149,11 +159,7 @@ def build_writer_input(
         raise ProposalPrerequisiteError(f"Persisted Estimator output is missing for run {run_id}.")
     _validate_estimate_consistency(estimate, run_id, current_version)
 
-    tender_title = run.name or run.tender_filename
-    if run.tender_document_id is not None:
-        doc = session.get(LibraryDocument, run.tender_document_id)
-        if doc is not None and doc.title:
-            tender_title = doc.title
+    tender_title = resolve_tender_title(session, run)
 
     analysis = run.analysis_result if isinstance(run.analysis_result, dict) else {}
     contradictions = [
@@ -202,6 +208,17 @@ def get_next_draft_version(session: Session, run_id: UUID) -> int:
     """Return the next sequential draft version for a run (1 if none exist)."""
     max_ver = session.scalar(select(func.max(Draft.version)).where(Draft.run_id == run_id))
     return int(max_ver or 0) + 1
+
+
+def list_draft_versions(session: Session, run_id: UUID) -> list[int]:
+    """Return all persisted proposal draft version numbers for a run, newest first."""
+    stmt = (
+        select(Draft.version)
+        .where(Draft.run_id == run_id)
+        .distinct()
+        .order_by(Draft.version.desc())
+    )
+    return [int(v) for v in session.scalars(stmt).all()]
 
 
 def load_proposal_draft(session: Session, run_id: UUID) -> ProposalDraft | None:
@@ -294,6 +311,15 @@ def save_proposal_draft(
     run.proposal_draft = bound.model_dump(mode="json")
     run.writer_status = "completed"
     run.writer_error = None
+
+    # Invalidate any active Checkpoint 2 approval whenever a new draft version is saved.
+    from src.services.proposal_approval_service import invalidate_proposal_approvals
+
+    invalidate_proposal_approvals(
+        session,
+        run_id=run_id,
+        reason=f"Invalidated by new proposal draft v{bound.version}.",
+    )
     session.flush()
     return bound
 
@@ -324,7 +350,7 @@ def generate_proposal_draft(
         estimation_template_version=writer_input.estimate_result.estimation_template_version,
     )
 
-    if not force_regenerate:
+    if not force_regenerate and not writer_input.correction_instructions:
         existing = load_proposal_draft(session, run_id)
         if (
             existing is not None
@@ -339,7 +365,7 @@ def generate_proposal_draft(
         session,
         run_id=run_id,
         idempotency_key=idemp_key,
-        force_regenerate=force_regenerate,
+        force_regenerate=force_regenerate or bool(writer_input.correction_instructions),
     )
     draft = run_writer(
         writer_input=writer_input,

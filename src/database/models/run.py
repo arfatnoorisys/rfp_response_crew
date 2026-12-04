@@ -16,9 +16,12 @@ from src.database.base import Base, TimestampMixin, UUIDPrimaryKeyMixin
 
 if TYPE_CHECKING:
     from src.database.models.approval import Approval
+    from src.database.models.compliance_review import ComplianceReviewORM
     from src.database.models.draft import Draft
     from src.database.models.estimate import Estimate
     from src.database.models.evidence_item import EvidenceItem
+    from src.database.models.proposal_approval import ProposalApprovalORM
+    from src.database.models.proposal_export import ProposalExportORM
     from src.database.models.requirement import Requirement
     from src.database.models.run_step import RunStep
 
@@ -53,6 +56,12 @@ class Run(UUIDPrimaryKeyMixin, TimestampMixin, Base):
             "writer_status IN ('pending', 'running', 'completed', 'failed', 'retry_required')",
             name="valid_writer_status",
         ),
+        CheckConstraint(
+            "review_status IN ('pending', 'running', 'passed', 'passed_with_warnings', "
+            "'failed', 'needs_human_decision', 'retry_required')",
+            name="valid_review_status",
+        ),
+        CheckConstraint("review_cycles >= 0", name="non_negative_review_cycles"),
         Index("ix_runs_created_at", "created_at"),
         Index("ix_runs_status", "status"),
         Index("ix_runs_tender_document_id", "tender_document_id"),
@@ -92,6 +101,10 @@ class Run(UUIDPrimaryKeyMixin, TimestampMixin, Base):
     writer_status: Mapped[str] = mapped_column(String(32), nullable=False, default="pending")
     writer_error: Mapped[str | None] = mapped_column(Text, nullable=True)
     proposal_draft: Mapped[dict[str, Any] | None] = mapped_column(JSONB, nullable=True)
+    review_status: Mapped[str] = mapped_column(String(32), nullable=False, default="pending")
+    review_error: Mapped[str | None] = mapped_column(Text, nullable=True)
+    review_cycles: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    compliance_review: Mapped[dict[str, Any] | None] = mapped_column(JSONB, nullable=True)
     error_message: Mapped[str | None] = mapped_column(Text, nullable=True)
     started_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     completed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
@@ -126,4 +139,19 @@ class Run(UUIDPrimaryKeyMixin, TimestampMixin, Base):
         cascade="all, delete-orphan",
         passive_deletes=True,
         uselist=False,
+    )
+    compliance_reviews: Mapped[list[ComplianceReviewORM]] = relationship(
+        back_populates="run",
+        cascade="all, delete-orphan",
+        passive_deletes=True,
+    )
+    proposal_approvals: Mapped[list[ProposalApprovalORM]] = relationship(
+        back_populates="run",
+        cascade="all, delete-orphan",
+        passive_deletes=True,
+    )
+    proposal_exports: Mapped[list[ProposalExportORM]] = relationship(
+        back_populates="run",
+        cascade="all, delete-orphan",
+        passive_deletes=True,
     )

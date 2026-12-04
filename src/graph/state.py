@@ -50,3 +50,17 @@ class RFPWorkflowState(TypedDict, total=False):
     writer_error: str | None
     draft_version: int
     draft_section_count: int
+
+    # Compliance Reviewer (Phase 10)
+    review_status: str
+    review_error: str | None
+    review_version: int
+    correction_cycle: int
+
+    # Checkpoint 2 & Export (Phase 11)
+    checkpoint_2_decision: Literal["approved", "rejected"]
+    checkpoint_2_actor: str
+    checkpoint_2_proposal_version: int
+    checkpoint_2_review_version: int
+    export_status: str
+    export_id: str | None

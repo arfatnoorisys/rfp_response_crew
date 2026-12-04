@@ -1,4 +1,4 @@
-"""Unified LangGraph StateGraph (Analyst -> CP1 -> Researcher || Estimator -> Join -> Writer)."""
+"""Unified LangGraph StateGraph (Analyst -> CP1 -> Parallel -> Writer <-> Reviewer -> CP2)."""
 
 from __future__ import annotations
 
@@ -13,6 +13,8 @@ from langgraph.types import interrupt
 from src.graph.state import RFPWorkflowState
 
 CHECKPOINT_1_ID = "compliance_matrix"
+CHECKPOINT_2_ID = "final_proposal"
+MAX_CORRECTION_CYCLES = 2
 
 
 def compute_thread_id(run_id: UUID | str) -> str:
@@ -37,6 +39,35 @@ def _route_after_parallel_join(state: RFPWorkflowState) -> Literal["writer", "__
     return END
 
 
+def _route_after_writer(state: RFPWorkflowState) -> Literal["compliance_reviewer", "__end__"]:
+    if state.get("writer_status") == "completed":
+        return "compliance_reviewer"
+    return END
+
+
+def _route_after_compliance_review(
+    state: RFPWorkflowState,
+) -> Literal["writer", "human_checkpoint_2", "__end__"]:
+    status = state.get("review_status")
+    cycle = int(state.get("correction_cycle") or 0)
+    if status == "failed" and cycle < MAX_CORRECTION_CYCLES:
+        return "writer"
+    if status in {"passed", "passed_with_warnings", "needs_human_decision"}:
+        return "human_checkpoint_2"
+    return END
+
+
+def _route_after_checkpoint_2(
+    state: RFPWorkflowState,
+) -> Literal["checkpoint_2_approved", "checkpoint_2_rejected"]:
+    decision = state.get("checkpoint_2_decision")
+    if decision == "approved":
+        return "checkpoint_2_approved"
+    if decision == "rejected":
+        return "checkpoint_2_rejected"
+    raise ValueError(f"Invalid checkpoint_2_decision '{decision}' after resume.")
+
+
 def build_rfp_workflow_graph(
     *,
     analyze_and_persist_node: Callable[[RFPWorkflowState], dict[str, Any]],
@@ -47,10 +78,17 @@ def build_rfp_workflow_graph(
     estimator_node: Callable[[RFPWorkflowState], dict[str, Any]],
     join_node: Callable[[RFPWorkflowState], dict[str, Any]],
     writer_node: Callable[[RFPWorkflowState], dict[str, Any]] | None = None,
+    compliance_reviewer_node: Callable[[RFPWorkflowState], dict[str, Any]] | None = None,
+    verify_checkpoint_2_resume_node: (
+        Callable[[RFPWorkflowState, Any], dict[str, Any]] | None
+    ) = None,
+    on_checkpoint_2_approved_node: Callable[[RFPWorkflowState], dict[str, Any]] | None = None,
+    on_checkpoint_2_rejected_node: Callable[[RFPWorkflowState], dict[str, Any]] | None = None,
+    docx_export_node: Callable[[RFPWorkflowState], dict[str, Any]] | None = None,
     checkpointer: BaseCheckpointSaver[Any] | None = None,
     interrupt_before: Sequence[str] | None = None,
 ) -> Any:
-    """Compile the single unified LangGraph StateGraph through Phase 9 Writer."""
+    """Compile the single unified LangGraph StateGraph across Phases 5-11."""
 
     def human_checkpoint_1(state: RFPWorkflowState) -> dict[str, Any]:
         resume_payload = interrupt(
@@ -63,6 +101,20 @@ def build_rfp_workflow_graph(
             }
         )
         return verify_resume_node(state, resume_payload)
+
+    def human_checkpoint_2(state: RFPWorkflowState) -> dict[str, Any]:
+        resume_payload = interrupt(
+            {
+                "checkpoint": CHECKPOINT_2_ID,
+                "run_id": state["run_id"],
+                "proposal_version": state.get("draft_version", 1),
+                "review_version": state.get("review_version", 1),
+                "review_status": state.get("review_status", "pending"),
+            }
+        )
+        if verify_checkpoint_2_resume_node is not None:
+            return verify_checkpoint_2_resume_node(state, resume_payload)
+        return {"workflow_stage": "checkpoint_2"}
 
     builder = StateGraph(RFPWorkflowState)
     builder.add_node("requirements_analyst", analyze_and_persist_node)
@@ -102,7 +154,56 @@ def build_rfp_workflow_graph(
             END: END,
         },
     )
-    builder.add_edge("writer", END)
+
+    if compliance_reviewer_node is None:
+        builder.add_edge("writer", END)
+    else:
+        builder.add_node("compliance_reviewer", compliance_reviewer_node)
+        builder.add_node("human_checkpoint_2", human_checkpoint_2)
+        builder.add_node(
+            "checkpoint_2_approved",
+            on_checkpoint_2_approved_node
+            if on_checkpoint_2_approved_node is not None
+            else (lambda _state: {"workflow_stage": "checkpoint_2_approved"}),
+        )
+        builder.add_node(
+            "checkpoint_2_rejected",
+            on_checkpoint_2_rejected_node
+            if on_checkpoint_2_rejected_node is not None
+            else (lambda _state: {"workflow_stage": "checkpoint_2_rejected"}),
+        )
+        builder.add_node(
+            "docx_export",
+            docx_export_node
+            if docx_export_node is not None
+            else (lambda _state: {"export_status": "waiting", "workflow_stage": "docx_export"}),
+        )
+
+        builder.add_conditional_edges(
+            "writer",
+            _route_after_writer,
+            {"compliance_reviewer": "compliance_reviewer", END: END},
+        )
+        builder.add_conditional_edges(
+            "compliance_reviewer",
+            _route_after_compliance_review,
+            {
+                "writer": "writer",
+                "human_checkpoint_2": "human_checkpoint_2",
+                END: END,
+            },
+        )
+        builder.add_conditional_edges(
+            "human_checkpoint_2",
+            _route_after_checkpoint_2,
+            {
+                "checkpoint_2_approved": "checkpoint_2_approved",
+                "checkpoint_2_rejected": "checkpoint_2_rejected",
+            },
+        )
+        builder.add_edge("checkpoint_2_rejected", END)
+        builder.add_edge("checkpoint_2_approved", "docx_export")
+        builder.add_edge("docx_export", END)
 
     return builder.compile(
         checkpointer=checkpointer,
