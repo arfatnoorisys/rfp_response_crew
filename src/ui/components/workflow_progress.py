@@ -25,6 +25,7 @@ class WorkflowStageItem:
     state_label: str
     icon: str
     badge_color: str
+    sub_items: tuple[tuple[str, str], ...] = ()
 
 
 @dataclass(frozen=True, slots=True)
@@ -66,6 +67,8 @@ def _stage(
     title: str,
     section_key: str,
     state: StageState,
+    *,
+    sub_items: tuple[tuple[str, str], ...] = (),
 ) -> WorkflowStageItem:
     label, icon, color = _STATE_META[state]
     return WorkflowStageItem(
@@ -76,6 +79,7 @@ def _stage(
         state_label=label,
         icon=icon,
         badge_color=color,
+        sub_items=sub_items,
     )
 
 
@@ -96,22 +100,33 @@ def build_seven_stage_progress(snapshot: WorkflowSnapshot) -> WorkspaceProgress:
     else:
         s2 = _map_node_state(cp1_node.status)
 
-    # 3. Research and Estimation
+    # 3. Research and Estimation (Researcher + Estimator grouped as sub-processes)
     r_stat = nodes["researcher"].status
     e_stat = nodes["estimator"].status
-    j_stat = nodes["join_research_and_estimation"].status
-    if "failed" in (r_stat, e_stat, j_stat) or "retry_required" in (r_stat, e_stat, j_stat):
+    r_state = _map_node_state(r_stat)
+    e_state = _map_node_state(e_stat)
+    if "failed" in (r_stat, e_stat) or "retry_required" in (r_stat, e_stat):
         s3: StageState = "failed"
-    elif j_stat == "completed" or (r_stat == "completed" and e_stat == "completed"):
+    elif r_stat == "completed" and e_stat == "completed":
         s3 = "completed"
     elif (
         "running" in (r_stat, e_stat)
-        or step in {"checkpoint_1_approved", "parallel_research_and_estimation"}
-        or (s2 == "completed" and step == "phase_8_completed")
+        or "completed" in (r_stat, e_stat)
+        or step
+        in {
+            "checkpoint_1_approved",
+            "parallel_research_and_estimation",
+            "research_and_estimation",
+        }
     ):
         s3 = "current"
     else:
         s3 = "waiting"
+
+    research_sub_items = (
+        ("Researcher", _STATE_META[r_state][0]),
+        ("Estimator", _STATE_META[e_state][0]),
+    )
 
     # 4. Proposal Draft
     w_stat = nodes["writer"].status
@@ -127,6 +142,7 @@ def build_seven_stage_progress(snapshot: WorkflowSnapshot) -> WorkspaceProgress:
         s4 = "completed"
     elif w_stat == "running" or step in {
         "writer",
+        "proposal_draft",
         "writer_correction_required",
         "phase_8_completed",
     }:
@@ -171,7 +187,13 @@ def build_seven_stage_progress(snapshot: WorkflowSnapshot) -> WorkspaceProgress:
     stages = (
         _stage(1, "Requirements Analysis", "requirements", s1),
         _stage(2, "Requirements Approval", "checkpoint_1", s2),
-        _stage(3, "Research & Estimation", "research_estimation", s3),
+        _stage(
+            3,
+            "Research & Estimation",
+            "research_estimation",
+            s3,
+            sub_items=research_sub_items,
+        ),
         _stage(4, "Proposal Draft", "proposal_draft", s4),
         _stage(5, "Compliance Review", "compliance_review", s5),
         _stage(6, "Final Approval", "checkpoint_2_export", s6),
@@ -258,5 +280,7 @@ def render_status_and_progress(snapshot: WorkflowSnapshot) -> WorkspaceProgress:
                 with st.container(border=True):
                     st.markdown(f"{stg.icon} **{stg.order}. {stg.title}**")
                     st.badge(stg.state_label, color=stg.badge_color)
+                    for sub_name, sub_status in stg.sub_items:
+                        st.caption(f"{sub_name}: {sub_status}")
 
     return progress

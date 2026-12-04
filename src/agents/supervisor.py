@@ -669,6 +669,7 @@ def _build_workflow_for_run(
             max_steps=max_steps,
             langfuse_client=langfuse_client,
             branch_tracker=tracker,
+            run_writer_after_join=run_writer_after_join,
         )
     else:
 
@@ -966,6 +967,7 @@ def resume_checkpoint_1(
     session_factory: Callable[[], AbstractContextManager[Session]] = session_scope,
     budget_usd: Decimal = DEFAULT_RUN_BUDGET_USD,
     max_steps: int = MAX_RUN_STEPS,
+    run_writer_after_join: bool = True,
 ) -> Checkpoint1ResumeOutcome:
     """Resume the paused LangGraph workflow at Checkpoint 1 using the run's stable thread_id."""
     session.execute(select(Run.id).where(Run.id == run_id).with_for_update())
@@ -1030,6 +1032,7 @@ def resume_checkpoint_1(
             actor=cleaned_actor,
             session_factory=session_factory,
             run_downstream_after_approval=run_downstream,
+            run_writer_after_join=run_downstream and run_writer_after_join,
         )
         config = {"configurable": {"thread_id": thread_id}}
         snapshot = graph.get_state(config)
@@ -1094,14 +1097,24 @@ def resume_checkpoint_1(
                 )
 
     flush_langfuse(lf_client)
+    final_status = run.status
+    final_step = run.current_step
+    final_req_ver = run.requirements_version or 1
+    if run_downstream:
+        with session_factory() as refresh_s:
+            refreshed = refresh_s.get(Run, run_id)
+            if refreshed is not None:
+                final_status = refreshed.status
+                final_step = refreshed.current_step
+                final_req_ver = refreshed.requirements_version or final_req_ver
     return Checkpoint1ResumeOutcome(
         run_id=run.id,
         thread_id=thread_id,
         trace_id=trace_id,
         decision=decision,
-        status=run.status,
-        current_step=run.current_step,
-        requirements_version=run.requirements_version or 1,
+        status=final_status,
+        current_step=final_step,
+        requirements_version=final_req_ver,
         already_settled=False,
     )
 
@@ -1131,6 +1144,7 @@ def _build_parallel_nodes(
     max_steps: int,
     langfuse_client: Any,
     branch_tracker: dict[str, bool],
+    run_writer_after_join: bool = False,
 ) -> tuple[
     Callable[[RFPWorkflowState], dict[str, Any]],
     Callable[[RFPWorkflowState], dict[str, Any]],
@@ -1437,11 +1451,26 @@ def _build_parallel_nodes(
             r_status = state.get("research_status") or run.research_status
             e_status = state.get("estimation_status") or run.estimation_status
 
+            if r_status == "completed" and load_research_result(s, run_id) is None:
+                r_status = "retry_required"
+                run.research_status = "retry_required"
+                run.research_error = (
+                    run.research_error or "Researcher completed without persisted evidence result."
+                )
+            if e_status == "completed" and load_estimate_result(s, run_id) is None:
+                e_status = "retry_required"
+                run.estimation_status = "retry_required"
+                run.estimation_error = (
+                    run.estimation_error or "Estimator completed without persisted estimate result."
+                )
+
             if r_status == "completed" and e_status == "completed":
                 parallel_status = "completed"
                 run.parallel_execution_status = "completed"
                 run.status = "running"
-                run.current_step = "phase_8_completed"
+                run.current_step = (
+                    "proposal_draft" if run_writer_after_join else "phase_8_completed"
+                )
                 run.error_message = None
             elif "completed" in (r_status, e_status):
                 parallel_status = "partial_completed"
@@ -1476,14 +1505,15 @@ def _build_parallel_nodes(
         ):
             pass
 
+        next_stage = (
+            ("proposal_draft" if run_writer_after_join else "phase_8_completed")
+            if parallel_status == "completed"
+            else "parallel_retry_required"
+        )
         return {
             "parallel_execution_status": parallel_status,
-            "workflow_stage": "phase_8_completed"
-            if parallel_status == "completed"
-            else "parallel_retry_required",
-            "workflow_status": "phase_8_completed"
-            if parallel_status == "completed"
-            else "parallel_retry_required",
+            "workflow_stage": next_stage,
+            "workflow_status": next_stage,
         }
 
     return researcher_node, estimator_node, join_node
@@ -1501,6 +1531,7 @@ def run_phase8_parallel(
     settings: Settings | None = None,
     checkpointer: BaseCheckpointSaver[Any] | None = None,
     langfuse_client: Any = None,
+    run_writer_after_join: bool = False,
 ) -> Phase8ParallelOutcome:
     """Execute or recover concurrent Researcher + Estimator on the unified LangGraph thread."""
     lf_client = langfuse_client if langfuse_client is not None else get_langfuse_client(settings)
@@ -1551,6 +1582,7 @@ def run_phase8_parallel(
             actor=actor,
             session_factory=session_factory,
             run_downstream_after_approval=True,
+            run_writer_after_join=run_writer_after_join,
             branch_tracker=tracker,
         )
         config = {"configurable": {"thread_id": thread_id}}
@@ -1655,6 +1687,12 @@ def _build_writer_node(
         writer_key = f"writer:v{req_ver}:unresolved"
         try:
             with session_factory() as prep_s:
+                prep_run = prep_s.get(Run, run_id)
+                if prep_run is not None:
+                    prep_run.status = "running"
+                    prep_run.current_step = "writer"
+                    prep_run.writer_status = "running"
+                    prep_s.flush()
                 w_input = build_writer_input(
                     prep_s,
                     run_id=run_id,

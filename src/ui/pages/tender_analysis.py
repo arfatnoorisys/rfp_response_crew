@@ -95,6 +95,7 @@ def resolve_default_workspace_section(
         return "checkpoint_1"
     if snapshot.current_step in {
         "writer",
+        "proposal_draft",
         "phase_9_completed",
         "writer_failed",
         "writer_retry_required",

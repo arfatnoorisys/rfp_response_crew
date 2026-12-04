@@ -478,7 +478,16 @@ def get_workflow_snapshot(
 
     tender_name = resolve_tender_title(session, run)
     remaining_budget = max(Decimal("0"), budget_usd - total_cost)
-    workflow_stage = run.current_step or run.status
+    if (
+        r_status == "running"
+        or e_status == "running"
+        or run.current_step in {"checkpoint_1_approved", "parallel_research_and_estimation"}
+    ):
+        workflow_stage = "research_and_estimation"
+    elif w_status == "running" or run.current_step in {"writer", "proposal_draft"}:
+        workflow_stage = "proposal_draft"
+    else:
+        workflow_stage = run.current_step or run.status
     return WorkflowSnapshot(
         run_id=run.id,
         thread_id=thread_id,
