@@ -148,6 +148,6 @@ def test_run_history_outcome_labels_and_snapshot_overview_fields() -> None:
     assert snap.remaining_budget_usd == Decimal("2.750000")
     models = {m.node_id: m for m in build_graph_display_model(snap)}
     assert "checkpoint_2" in models
-    assert models["checkpoint_2"].status == "not_implemented"
+    assert models["checkpoint_2"].status == "waiting"
     assert models["writer"].status == "waiting"
-    assert models["compliance_reviewer"].status == "not_implemented"
+    assert models["compliance_reviewer"].status == "waiting"

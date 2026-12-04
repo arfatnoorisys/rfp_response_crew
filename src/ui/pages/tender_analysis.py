@@ -14,9 +14,11 @@ from src.agents.supervisor import (
     get_parallel_branch_duration_ms,
     get_workflow_snapshot,
     resume_checkpoint_1,
+    resume_checkpoint_2,
     run_phase5_analysis,
     run_phase8_parallel,
     run_phase9_writer,
+    run_phase10_compliance_review,
 )
 from src.database.models.approval import Approval
 from src.database.models.library_document import LibraryDocument
@@ -26,9 +28,11 @@ from src.database.session import session_scope
 from src.observability.langfuse_client import get_langfuse_client
 from src.providers.router import ProviderRouter
 from src.schemas.analysis_result import TenderAnalysisResult
+from src.schemas.compliance import ComplianceReview
 from src.schemas.estimate import EstimateResult
 from src.schemas.evidence import ResearchResult
 from src.schemas.proposal import ProposalDraft
+from src.schemas.proposal_approval import ProposalApprovalRecord, ProposalExportRecord
 from src.schemas.requirement import RequirementPriority
 from src.services.approval_service import (
     RequirementEdit,
@@ -37,9 +41,20 @@ from src.services.approval_service import (
     reject_checkpoint_1,
     update_run_requirements,
 )
+from src.services.compliance_service import list_compliance_reviews, load_compliance_review
 from src.services.estimation_service import load_estimate_result
 from src.services.library_queries import list_tenders
-from src.services.proposal_service import load_proposal_draft
+from src.services.proposal_approval_service import (
+    ELIGIBLE_REVIEW_STATUSES,
+    get_active_proposal_approval,
+    list_proposal_approvals,
+)
+from src.services.proposal_export_service import (
+    export_approved_proposal,
+    get_authorized_export_bytes,
+    list_proposal_exports,
+)
+from src.services.proposal_service import list_draft_versions, load_proposal_draft
 from src.services.requirement_service import (
     get_run_for_user,
     get_run_requirements,
@@ -63,12 +78,16 @@ _SECTION_KEYS: tuple[str, ...] = (
     "checkpoint_1",
     "research_estimation",
     "proposal_draft",
+    "compliance_review",
+    "checkpoint_2_export",
 )
 _SECTION_LABELS: dict[str, str] = {
     "requirements": "1. Requirements analysis",
     "checkpoint_1": "2. Checkpoint 1: Compliance matrix",
     "research_estimation": "3. Research & estimation",
     "proposal_draft": "4. Proposal draft",
+    "compliance_review": "5. Compliance review",
+    "checkpoint_2_export": "6. Checkpoint 2 & export",
 }
 _PRIORITY_OPTIONS: list[str] = [
     RequirementPriority.MUST.value,
@@ -93,6 +112,19 @@ def resolve_default_workspace_section(
         return str(requested_section)
     if snapshot is None:
         return "requirements"
+    if getattr(snapshot, "is_paused_at_checkpoint_2", False) is True or snapshot.current_step in {
+        "checkpoint_2_pending",
+        "checkpoint_2_approved",
+        "checkpoint_2_rejected",
+        "proposal_exported",
+    }:
+        return "checkpoint_2_export"
+    if snapshot.current_step in {
+        "compliance_reviewer",
+        "writer_correction_required",
+        "review_failed",
+    }:
+        return "compliance_review"
     if snapshot.is_paused_at_checkpoint_1 or snapshot.run_status == "awaiting_approval":
         return "checkpoint_1"
     if snapshot.current_step in {
@@ -130,6 +162,19 @@ def _render_active_stage_callout(snapshot: WorkflowSnapshot) -> None:
             title="Run rejected",
             icon=":material/cancel:",
         )
+    elif snapshot.is_paused_at_checkpoint_2:
+        st.warning(
+            "LangGraph is paused at Human Checkpoint 2. Inspect the 9-section proposal and "
+            "compliance findings, then Approve & export DOCX or Reject.",
+            title="Action required: Checkpoint 2 approval",
+            icon=":material/pause_circle:",
+        )
+    elif snapshot.current_step == "proposal_exported":
+        st.success(
+            "Proposal approved at Checkpoint 2 and exported as a controlled DOCX.",
+            title="Workflow complete",
+            icon=":material/check_circle:",
+        )
     elif snapshot.is_paused_at_checkpoint_1:
         st.warning(
             "LangGraph is paused at Human Checkpoint 1. Review or edit the compliance matrix "
@@ -138,11 +183,11 @@ def _render_active_stage_callout(snapshot: WorkflowSnapshot) -> None:
             icon=":material/pause_circle:",
         )
     elif snapshot.current_step == "phase_9_completed":
-        st.success(
-            "Proposal draft generated and persisted. Phase 10 (Compliance Reviewer) and "
-            "Phase 11 (Checkpoint 2 & DOCX Export) are not yet implemented.",
+        st.info(
+            "Proposal draft generated and persisted. Open Compliance review to audit "
+            "requirements, evidence, and financials.",
             title="Phase 9 complete",
-            icon=":material/check_circle:",
+            icon=":material/fact_check:",
         )
     elif snapshot.current_step in {"writer_failed", "writer_retry_required"}:
         st.error(
@@ -980,6 +1025,380 @@ def _render_proposal_draft_section(
                 )
 
 
+def _render_compliance_review_section(
+    *,
+    settings: Any,
+    effective_actor: str,
+    run: Run,
+    draft: ProposalDraft | None,
+    review: ComplianceReview | None,
+    review_history: list[ComplianceReview],
+    draft_versions: list[int],
+    snapshot: WorkflowSnapshot,
+) -> None:
+    st.subheader("Compliance review")
+    st.caption(
+        "Phase 10 Compliance Reviewer: audits requirement coverage, Researcher evidence, "
+        "deterministic Estimator financials, and runs up to 2 bounded Writer correction cycles."
+    )
+
+    if draft is None:
+        st.info("Generate a proposal draft first before running the Compliance Reviewer.")
+        return
+
+    c1, c2 = st.columns(2)
+    run_review_clicked = c1.button(
+        "Run compliance review",
+        type="primary",
+        icon=":material/fact_check:",
+        key=f"ws_run_review_{run.id}",
+        disabled=snapshot.run_status == "rejected",
+        width="stretch",
+    )
+    force_review_clicked = c2.button(
+        "Re-run compliance review",
+        icon=":material/refresh:",
+        key=f"ws_rerun_review_{run.id}",
+        disabled=snapshot.run_status == "rejected",
+        width="stretch",
+    )
+
+    if run_review_clicked or force_review_clicked:
+        try:
+            router = ProviderRouter.from_settings(settings)
+            with st.spinner("Auditing proposal against requirements, evidence, and financials..."):
+                outcome = run_phase10_compliance_review(
+                    run_id=run.id,
+                    router=router,
+                    actor=effective_actor,
+                    settings=settings,
+                    force_review=force_review_clicked,
+                )
+            st.success(
+                f"Compliance review finished: {outcome.review_status.replace('_', ' ')} "
+                f"(cycles: {outcome.correction_cycles}/2)."
+            )
+            st.rerun()
+        except Exception as exc:
+            st.error(f"Compliance review failed: {format_ui_error(exc)}")
+
+    if review is None:
+        st.info("Compliance review has not been run yet for this draft.")
+        return
+
+    active_review = review
+    if len(review_history) > 1:
+        rev_opts = [r.review_version for r in review_history]
+        chosen_ver = st.selectbox(
+            "Inspect review version",
+            options=rev_opts,
+            format_func=lambda v: f"Review v{v}",
+            key=f"ws_rev_ver_select_{run.id}",
+        )
+        active_review = next((r for r in review_history if r.review_version == chosen_ver), review)
+
+    with st.container(border=True):
+        m1, m2, m3, m4 = st.columns(4)
+        m1.metric("Review status", active_review.overall_status.replace("_", " ").capitalize())
+        m2.metric("Review version", f"v{active_review.review_version}")
+        m3.metric("Proposal version", f"v{active_review.proposal_version}")
+        m4.metric("Correction cycle", f"{active_review.correction_cycle} / 2")
+
+        if draft_versions:
+            st.caption("Persisted draft versions: " + ", ".join(f"v{v}" for v in draft_versions))
+
+        if active_review.critical_gaps:
+            with st.expander(f"Critical gaps ({len(active_review.critical_gaps)})", expanded=True):
+                for gap in active_review.critical_gaps:
+                    st.error(gap)
+
+        if active_review.warnings:
+            with st.expander(f"Warnings ({len(active_review.warnings)})", expanded=False):
+                for w in active_review.warnings:
+                    st.warning(w)
+
+        if active_review.contradiction_findings:
+            with st.expander(
+                f"Contradictions ({len(active_review.contradiction_findings)})", expanded=False
+            ):
+                for cf in active_review.contradiction_findings:
+                    st.text(f"• {cf}")
+
+        if active_review.correction_requests:
+            with st.expander(
+                f"Correction requests ({len(active_review.correction_requests)})", expanded=False
+            ):
+                corr_rows = [
+                    {
+                        "Target": cr.target_id,
+                        "Section": cr.affected_section,
+                        "Issue": cr.issue,
+                        "Required correction": cr.required_correction,
+                    }
+                    for cr in active_review.correction_requests
+                ]
+                st.dataframe(
+                    pd.DataFrame(corr_rows),
+                    width="stretch",
+                    hide_index=True,
+                    alt="Compliance correction requests",
+                )
+
+    if active_review.requirement_reviews:
+        st.markdown("**Requirement coverage**")
+        req_rows = [
+            {
+                "Req ID": rr.requirement_id,
+                "Priority": rr.priority,
+                "Page": rr.source_page or "—",
+                "Approved Status": rr.approved_status,
+                "Coverage": rr.coverage_status,
+                "Sections": ", ".join(rr.proposal_sections),
+                "Gaps": "; ".join(rr.gaps),
+            }
+            for rr in active_review.requirement_reviews
+        ]
+        st.dataframe(
+            pd.DataFrame(req_rows),
+            width="stretch",
+            hide_index=True,
+            alt="Requirement coverage audit",
+        )
+
+    if active_review.claim_reviews:
+        st.markdown("**Evidence & claim verification**")
+        clm_rows = [
+            {
+                "Claim ID": cr.claim_id,
+                "Section": cr.proposal_section,
+                "Status": cr.verification_status,
+                "Evidence": ", ".join(cr.evidence_references),
+                "Explanation": cr.explanation,
+            }
+            for cr in active_review.claim_reviews
+        ]
+        st.dataframe(
+            pd.DataFrame(clm_rows),
+            width="stretch",
+            hide_index=True,
+            alt="Claim and evidence verification",
+        )
+
+    if active_review.financial_reviews:
+        st.markdown("**Financial consistency**")
+        fin_rows = [
+            {
+                "Field": fr.field,
+                "Proposal": fr.proposal_value or "—",
+                "Estimator": fr.estimator_value or "—",
+                "Status": fr.status,
+                "Explanation": fr.explanation,
+            }
+            for fr in active_review.financial_reviews
+        ]
+        st.dataframe(
+            pd.DataFrame(fin_rows),
+            width="stretch",
+            hide_index=True,
+            alt="Financial consistency audit",
+        )
+
+
+def _render_checkpoint_2_and_export_section(
+    *,
+    settings: Any,
+    effective_actor: str,
+    run: Run,
+    draft: ProposalDraft | None,
+    review: ComplianceReview | None,
+    cp2_approval: ProposalApprovalRecord | None,
+    approval_history: list[ProposalApprovalRecord],
+    exports: list[ProposalExportRecord],
+    snapshot: WorkflowSnapshot,
+) -> None:
+    st.subheader("Checkpoint 2: Human approval & DOCX export")
+    st.caption(
+        "Review the 9-section proposal and compliance findings, then approve to generate the "
+        "controlled Noorisys DOCX deliverable or reject."
+    )
+
+    if draft is None or review is None:
+        st.info("Complete Writer drafting and Compliance Review before Checkpoint 2.")
+        return
+
+    with st.container(border=True):
+        c1, c2, c3, c4 = st.columns(4)
+        c1.metric("Proposal version", f"v{draft.version}")
+        c2.metric("Review status", review.overall_status.replace("_", " ").capitalize())
+        c3.metric("Language", format_language(draft.language))
+        c4.metric(
+            "Checkpoint 2",
+            cp2_approval.decision.capitalize() if cp2_approval else "Pending",
+        )
+
+    with st.expander("Nine-section proposal preview", expanded=False):
+        sec_map = {s.section_key: s for s in draft.sections}
+        chosen_sec = st.selectbox(
+            "Section",
+            options=[s.section_key for s in draft.sections],
+            format_func=lambda k: f"{sec_map[k].section_order}. {sec_map[k].title}",
+            key=f"ws_cp2_preview_sec_{run.id}_{draft.version}",
+        )
+        sec = sec_map[chosen_sec]
+        st.markdown(f"### {sec.section_order}. {sec.title}")
+        st.markdown(sec.content)
+        if sec.requirement_references:
+            st.caption("Requirements: " + ", ".join(sec.requirement_references))
+        if sec.evidence_references:
+            st.caption("Evidence: " + ", ".join(sec.evidence_references))
+
+    eligible_for_decision = review.overall_status in ELIGIBLE_REVIEW_STATUSES
+    if eligible_for_decision and snapshot.run_status != "rejected":
+        with st.form(f"ws_cp2_decision_form_{run.id}_{draft.version}", enter_to_submit=False):
+            comment_input = st.text_area(
+                "Approval comment (optional) or rejection reason (required to reject)",
+                key=f"ws_cp2_comment_{run.id}_{draft.version}",
+            )
+            b1, b2 = st.columns(2)
+            approve_btn = b1.form_submit_button(
+                "Approve & export DOCX",
+                type="primary",
+                icon=":material/check_circle:",
+                width="stretch",
+            )
+            reject_btn = b2.form_submit_button(
+                "Reject proposal",
+                icon=":material/cancel:",
+                width="stretch",
+            )
+        if approve_btn:
+            try:
+                storage = S3Storage(settings)
+                with st.spinner("Recording approval and generating controlled DOCX..."):
+                    outcome = resume_checkpoint_2(
+                        run_id=run.id,
+                        decision="approved",
+                        actor=effective_actor,
+                        comments=comment_input,
+                        expected_proposal_version=draft.version,
+                        expected_review_version=review.review_version,
+                        storage=storage,
+                        settings=settings,
+                    )
+                st.success(f"Approved draft v{outcome.proposal_version} and exported DOCX.")
+                st.rerun()
+            except Exception as exc:
+                st.error(f"Checkpoint 2 approval/export failed: {format_ui_error(exc)}")
+        elif reject_btn:
+            if not comment_input.strip():
+                st.error("A rejection reason is required.")
+            else:
+                try:
+                    storage = S3Storage(settings)
+                    resume_checkpoint_2(
+                        run_id=run.id,
+                        decision="rejected",
+                        actor=effective_actor,
+                        reason=comment_input,
+                        storage=storage,
+                        settings=settings,
+                    )
+                    st.warning("Proposal rejected at Checkpoint 2.")
+                    st.rerun()
+                except Exception as exc:
+                    st.error(f"Checkpoint 2 rejection failed: {format_ui_error(exc)}")
+
+    if approval_history:
+        with st.expander("Approval history", expanded=False):
+            app_rows = [
+                {
+                    "Decision": a.decision,
+                    "Actor": a.actor,
+                    "Draft": f"v{a.proposal_version}",
+                    "Review": f"v{a.review_version}",
+                    "Active": a.is_active,
+                    "Comments": a.comments or "",
+                }
+                for a in approval_history
+            ]
+            st.dataframe(
+                pd.DataFrame(app_rows),
+                width="stretch",
+                hide_index=True,
+                alt="Checkpoint 2 approval history",
+            )
+
+    st.markdown("**DOCX export**")
+    completed_exports = [e for e in exports if e.export_status == "completed"]
+    if (
+        cp2_approval is not None
+        and cp2_approval.is_active
+        and cp2_approval.decision == "approved"
+        and not any(e.approval_id == cp2_approval.approval_id for e in completed_exports)
+    ):
+        if st.button(
+            "Generate DOCX export",
+            type="primary",
+            icon=":material/description:",
+            key=f"ws_retry_export_{run.id}_{cp2_approval.approval_id}",
+        ):
+            storage = S3Storage(settings)
+            run_db_or_stop(
+                lambda s: export_approved_proposal(
+                    s,
+                    run_id=run.id,
+                    storage=storage,
+                    actor=effective_actor,
+                    langfuse_client=get_langfuse_client(settings),
+                )
+            )
+            st.rerun()
+
+    if completed_exports:
+        latest_exp = completed_exports[0]
+        with st.container(border=True):
+            st.write(f"**File:** `{latest_exp.filename}`")
+            st.caption(
+                f"Template: {latest_exp.template_name} (v{latest_exp.template_version}) · "
+                f"Size: {latest_exp.file_size_bytes} bytes · "
+                f"SHA-256: `{latest_exp.checksum_sha256[:16]}...`"
+            )
+            dl_cache_key = f"ws_export_bytes_{latest_exp.export_id}"
+            if dl_cache_key not in st.session_state:
+                if st.button(
+                    "Prepare DOCX download",
+                    type="primary",
+                    icon=":material/download:",
+                    key=f"ws_prepare_dl_{latest_exp.export_id}",
+                ):
+                    storage = S3Storage(settings)
+                    _, dl_bytes = run_db_or_stop(
+                        lambda s: get_authorized_export_bytes(
+                            s,
+                            run_id=run.id,
+                            export_id=latest_exp.export_id,
+                            storage=storage,
+                            actor=effective_actor,
+                        )
+                    )
+                    st.session_state[dl_cache_key] = dl_bytes
+                    st.rerun()
+            else:
+                st.download_button(
+                    "Download approved DOCX",
+                    data=st.session_state[dl_cache_key],
+                    file_name=latest_exp.filename,
+                    mime=(
+                        "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
+                    ),
+                    type="primary",
+                    icon=":material/download:",
+                    key=f"ws_download_docx_{latest_exp.export_id}",
+                )
+    else:
+        st.info("No final DOCX export exists yet. Human approval is required before export.")
+
+
 def render_page() -> None:
     """Render the unified Tender Analysis Workspace."""
     st.caption(
@@ -1105,6 +1524,12 @@ def render_page() -> None:
         research_res = load_research_result(s, run.id)
         estimate_res = load_estimate_result(s, run.id)
         draft_res = load_proposal_draft(s, run.id)
+        draft_versions = list_draft_versions(s, run.id)
+        review_res = load_compliance_review(s, run.id)
+        review_history = list_compliance_reviews(s, run.id)
+        cp2_approval = get_active_proposal_approval(s, run.id)
+        cp2_history = list_proposal_approvals(s, run.id)
+        exports = list_proposal_exports(s, run.id)
         agent_dur = get_parallel_branch_duration_ms(s, run.id)
         snapshot = get_workflow_snapshot(s, run_id=run.id, actor=auth_actor, settings=settings)
         return (
@@ -1115,6 +1540,12 @@ def render_page() -> None:
             research_res,
             estimate_res,
             draft_res,
+            draft_versions,
+            review_res,
+            review_history,
+            cp2_approval,
+            cp2_history,
+            exports,
             agent_dur,
             snapshot,
         )
@@ -1133,6 +1564,12 @@ def render_page() -> None:
         research_res,
         estimate_res,
         draft_res,
+        draft_versions,
+        review_res,
+        review_history,
+        cp2_approval,
+        cp2_history,
+        exports,
         agent_dur,
         wf_snapshot,
     ) = bundle
@@ -1181,12 +1618,35 @@ def render_page() -> None:
             agent_duration_ms=agent_dur,
             snapshot=wf_snapshot,
         )
-    else:
+    elif active_section == "proposal_draft":
         _render_proposal_draft_section(
             settings=settings,
             effective_actor=effective_actor,
             run=run,
             draft=draft_res,
+            snapshot=wf_snapshot,
+        )
+    elif active_section == "compliance_review":
+        _render_compliance_review_section(
+            settings=settings,
+            effective_actor=effective_actor,
+            run=run,
+            draft=draft_res,
+            review=review_res,
+            review_history=review_history,
+            draft_versions=draft_versions,
+            snapshot=wf_snapshot,
+        )
+    else:
+        _render_checkpoint_2_and_export_section(
+            settings=settings,
+            effective_actor=effective_actor,
+            run=run,
+            draft=draft_res,
+            review=review_res,
+            cp2_approval=cp2_approval,
+            approval_history=cp2_history,
+            exports=exports,
             snapshot=wf_snapshot,
         )
 

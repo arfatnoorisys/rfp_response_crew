@@ -524,6 +524,17 @@ def run_writer(
         ],
         "estimator_output": writer_input.estimate_result.model_dump(mode="json"),
     }
+    if writer_input.correction_instructions:
+        payload["correction_cycle"] = writer_input.correction_cycle
+        payload["correction_instructions"] = writer_input.correction_instructions
+        payload["previous_sections"] = {
+            k: v[:3000] for k, v in writer_input.previous_sections.items()
+        }
+        payload["correction_directive"] = (
+            "Apply ONLY the targeted corrections listed in `correction_instructions`. "
+            "Preserve valid content in unaffected sections and keep all Estimator figures "
+            "and Researcher evidence exact."
+        )
 
     t0 = time.perf_counter()
     response = router.invoke(

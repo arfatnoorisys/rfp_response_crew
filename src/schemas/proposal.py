@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from decimal import Decimal
 from typing import Literal
 from uuid import UUID
 
@@ -79,6 +80,11 @@ def get_section_title(section_key: ProposalSectionKey, language: Literal["en", "
     return PROPOSAL_SECTION_TITLES[section_key][language]
 
 
+def format_money(value: Decimal) -> str:
+    """Format a Decimal monetary or hour amount with two decimal places."""
+    return f"{value:,.2f}"
+
+
 class WriterRequirementInput(BaseModel):
     """Approved requirement passed to the Writer without mutation."""
 
@@ -109,6 +115,9 @@ class WriterInput(BaseModel):
     approved_requirements: list[WriterRequirementInput] = Field(min_length=1)
     research_result: ResearchResult
     estimate_result: EstimateResult
+    correction_cycle: int = Field(default=0, ge=0, le=2)
+    correction_instructions: list[dict[str, str]] = Field(default_factory=list)
+    previous_sections: dict[str, str] = Field(default_factory=dict)
 
 
 class ClaimReference(BaseModel):

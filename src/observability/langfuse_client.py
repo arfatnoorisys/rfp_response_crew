@@ -46,6 +46,19 @@ _SAFE_METADATA_KEYS = frozenset(
         "generation_duration_ms",
         "retry_count",
         "reused_draft",
+        "review_status",
+        "review_version",
+        "correction_cycle",
+        "overall_status",
+        "critical_gaps_count",
+        "warnings_count",
+        "correction_requests_count",
+        "proposal_version",
+        "approval_decision",
+        "template_version",
+        "export_status",
+        "file_size_bytes",
+        "reused_export",
     }
 )
 
