@@ -18,6 +18,7 @@ from src.config import Settings
 from src.database.checkpoint import open_checkpointer
 from src.database.models.run import Run
 from src.database.models.run_step import RunStep
+from src.graph.state import RFPWorkflowState
 from src.graph.workflow import build_rfp_workflow_graph, compute_thread_id
 from src.observability.langfuse_client import get_run_trace_id, get_run_trace_url
 from src.providers.cost_tracker import DEFAULT_RUN_BUDGET_USD, get_run_total_cost
@@ -123,8 +124,13 @@ def _read_langgraph_state(
             else open_checkpointer(settings=settings, setup=True)
         )
         with cp_ctx as active_cp:
-            noop = lambda _s: {}  # noqa: E731
-            noop_resume = lambda _s, _p: {}  # noqa: E731
+
+            def noop(_s: RFPWorkflowState) -> dict[str, Any]:
+                return {}
+
+            def noop_resume(_s: RFPWorkflowState, _p: Any) -> dict[str, Any]:
+                return {}
+
             graph = build_rfp_workflow_graph(
                 analyze_and_persist_node=noop,
                 verify_resume_node=noop_resume,

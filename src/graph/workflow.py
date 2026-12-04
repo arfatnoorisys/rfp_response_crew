@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable, Sequence
-from typing import Any, Literal
+from typing import Any, Literal, cast
 from uuid import UUID
 
 from langgraph.checkpoint.base import BaseCheckpointSaver
@@ -36,13 +36,13 @@ def _route_after_checkpoint_1(
 def _route_after_parallel_join(state: RFPWorkflowState) -> Literal["writer", "__end__"]:
     if state.get("parallel_execution_status") == "completed":
         return "writer"
-    return END
+    return "__end__"
 
 
 def _route_after_writer(state: RFPWorkflowState) -> Literal["compliance_reviewer", "__end__"]:
     if state.get("writer_status") == "completed":
         return "compliance_reviewer"
-    return END
+    return "__end__"
 
 
 def _route_after_compliance_review(
@@ -54,7 +54,7 @@ def _route_after_compliance_review(
         return "writer"
     if status in {"passed", "passed_with_warnings", "needs_human_decision"}:
         return "human_checkpoint_2"
-    return END
+    return "__end__"
 
 
 def _route_after_checkpoint_2(
@@ -116,20 +116,31 @@ def build_rfp_workflow_graph(
             return verify_checkpoint_2_resume_node(state, resume_payload)
         return {"workflow_stage": "checkpoint_2"}
 
+    def _default_writer_node(_state: RFPWorkflowState) -> dict[str, Any]:
+        return {"writer_status": "waiting", "workflow_stage": "phase_8_completed"}
+
+    def _default_cp2_approved(_state: RFPWorkflowState) -> dict[str, Any]:
+        return {"workflow_stage": "checkpoint_2_approved"}
+
+    def _default_cp2_rejected(_state: RFPWorkflowState) -> dict[str, Any]:
+        return {"workflow_stage": "checkpoint_2_rejected"}
+
+    def _default_docx_export(_state: RFPWorkflowState) -> dict[str, Any]:
+        return {"export_status": "waiting", "workflow_stage": "docx_export"}
+
     builder = StateGraph(RFPWorkflowState)
-    builder.add_node("requirements_analyst", analyze_and_persist_node)
-    builder.add_node("human_checkpoint_1", human_checkpoint_1)
-    builder.add_node("checkpoint_1_approved", on_approved_node)
-    builder.add_node("checkpoint_1_rejected", on_rejected_node)
-    builder.add_node("researcher", researcher_node)
-    builder.add_node("estimator", estimator_node)
-    builder.add_node("join_research_and_estimation", join_node)
-    builder.add_node(
-        "writer",
-        writer_node
-        if writer_node is not None
-        else (lambda _state: {"writer_status": "waiting", "workflow_stage": "phase_8_completed"}),
-    )
+
+    def _add(name: str, fn: Callable[[RFPWorkflowState], dict[str, Any]]) -> None:
+        builder.add_node(name, cast(Any, fn))
+
+    _add("requirements_analyst", analyze_and_persist_node)
+    _add("human_checkpoint_1", human_checkpoint_1)
+    _add("checkpoint_1_approved", on_approved_node)
+    _add("checkpoint_1_rejected", on_rejected_node)
+    _add("researcher", researcher_node)
+    _add("estimator", estimator_node)
+    _add("join_research_and_estimation", join_node)
+    _add("writer", writer_node if writer_node is not None else _default_writer_node)
 
     builder.add_edge(START, "requirements_analyst")
     builder.add_edge("requirements_analyst", "human_checkpoint_1")
@@ -158,25 +169,23 @@ def build_rfp_workflow_graph(
     if compliance_reviewer_node is None:
         builder.add_edge("writer", END)
     else:
-        builder.add_node("compliance_reviewer", compliance_reviewer_node)
-        builder.add_node("human_checkpoint_2", human_checkpoint_2)
-        builder.add_node(
+        _add("compliance_reviewer", compliance_reviewer_node)
+        _add("human_checkpoint_2", human_checkpoint_2)
+        _add(
             "checkpoint_2_approved",
             on_checkpoint_2_approved_node
             if on_checkpoint_2_approved_node is not None
-            else (lambda _state: {"workflow_stage": "checkpoint_2_approved"}),
+            else _default_cp2_approved,
         )
-        builder.add_node(
+        _add(
             "checkpoint_2_rejected",
             on_checkpoint_2_rejected_node
             if on_checkpoint_2_rejected_node is not None
-            else (lambda _state: {"workflow_stage": "checkpoint_2_rejected"}),
+            else _default_cp2_rejected,
         )
-        builder.add_node(
+        _add(
             "docx_export",
-            docx_export_node
-            if docx_export_node is not None
-            else (lambda _state: {"export_status": "waiting", "workflow_stage": "docx_export"}),
+            docx_export_node if docx_export_node is not None else _default_docx_export,
         )
 
         builder.add_conditional_edges(

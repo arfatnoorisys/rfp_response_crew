@@ -12,6 +12,7 @@ from typing import Any, Literal
 from uuid import UUID
 
 from docx import Document
+from docx.document import Document as DocxDocument
 from docx.shared import Pt
 from sqlalchemy import select
 from sqlalchemy.orm import Session
@@ -254,7 +255,7 @@ def _populate_template_table_rows(
     return True
 
 
-def _doc_has_placeholders(doc: Document) -> bool:
+def _doc_has_placeholders(doc: DocxDocument) -> bool:
     for p in doc.paragraphs:
         if "{{" in p.text:
             return True
@@ -267,7 +268,7 @@ def _doc_has_placeholders(doc: Document) -> bool:
 
 
 def _populate_placeholder_template(
-    doc: Document,
+    doc: DocxDocument,
     *,
     draft: ProposalDraft,
     tender_title: str,
@@ -442,7 +443,7 @@ def _populate_placeholder_template(
                                 _replace_placeholders_in_paragraph(p, replacements)
 
 
-def _add_table(doc: Document, headers: list[str], rows: list[list[str]]) -> None:
+def _add_table(doc: DocxDocument, headers: list[str], rows: list[list[str]]) -> None:
     table = doc.add_table(rows=1 + len(rows), cols=len(headers))
     table.style = "Table Grid" if "Table Grid" in doc.styles else table.style
     hdr_cells = table.rows[0].cells

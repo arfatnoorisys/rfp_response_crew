@@ -270,29 +270,29 @@ def save_research_result(
 
     persisted: list[EvidenceItemORM] = []
     for item in bound.evidence_items:
-        row = by_eid.get(item.evidence_id)
-        if row is None:
-            row = EvidenceItemORM(run_id=run_id, evidence_id=item.evidence_id)
-            session.add(row)
-        row.requirements_version = item.requirements_version
-        row.related_requirement_ids = list(item.related_requirement_ids)
-        row.source_document_id = item.source_document_id
-        row.source_chunk_id = item.source_chunk_id
-        row.source_document_title = item.source_document_title
-        row.source_document_type = item.source_document_type
-        row.data_classification = item.data_classification
-        row.original_language = item.original_language
-        row.exact_excerpt = item.exact_excerpt
-        row.page_start = item.page_start
-        row.page_end = item.page_end
-        row.section_heading = item.section_heading
-        row.source_location = item.source_location
-        row.proposal_section = item.proposal_section
-        row.relevance_score = item.relevance_score
-        row.retrieval_method = item.retrieval_method
-        row.supporting_explanation = item.supporting_explanation
-        row.verification_status = item.verification_status
-        persisted.append(row)
+        target_row = by_eid.get(item.evidence_id)
+        if target_row is None:
+            target_row = EvidenceItemORM(run_id=run_id, evidence_id=item.evidence_id)
+            session.add(target_row)
+        target_row.requirements_version = item.requirements_version
+        target_row.related_requirement_ids = list(item.related_requirement_ids)
+        target_row.source_document_id = item.source_document_id
+        target_row.source_chunk_id = item.source_chunk_id
+        target_row.source_document_title = item.source_document_title
+        target_row.source_document_type = item.source_document_type
+        target_row.data_classification = item.data_classification
+        target_row.original_language = item.original_language
+        target_row.exact_excerpt = item.exact_excerpt
+        target_row.page_start = item.page_start
+        target_row.page_end = item.page_end
+        target_row.section_heading = item.section_heading
+        target_row.source_location = item.source_location
+        target_row.proposal_section = item.proposal_section
+        target_row.relevance_score = item.relevance_score
+        target_row.retrieval_method = item.retrieval_method
+        target_row.supporting_explanation = item.supporting_explanation
+        target_row.verification_status = item.verification_status
+        persisted.append(target_row)
 
     session.flush()
     return persisted

@@ -249,7 +249,7 @@ def load_draft_sections(
         .order_by(Draft.section_order.asc().nulls_last(), Draft.created_at.asc())
     )
     rows = list(session.scalars(stmt).all())
-    order_map = {key: idx for idx, key in enumerate(PROPOSAL_SECTION_KEYS)}
+    order_map: dict[str, int] = {key: idx for idx, key in enumerate(PROPOSAL_SECTION_KEYS)}
     rows.sort(key=lambda r: (r.section_order or 99, order_map.get(r.section, 99)))
     return rows
 

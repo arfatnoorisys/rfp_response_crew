@@ -61,12 +61,12 @@ def save_analysis_result(
 
     persisted: list[RequirementORM] = []
     for req in bound_result.requirements:
-        row = existing_by_req_id.get(req.requirement_id)
-        if row is None:
-            row = RequirementORM(run_id=run_id, requirement_id=req.requirement_id)
-            session.add(row)
-        _apply_requirement_fields(row, req)
-        persisted.append(row)
+        target_row = existing_by_req_id.get(req.requirement_id)
+        if target_row is None:
+            target_row = RequirementORM(run_id=run_id, requirement_id=req.requirement_id)
+            session.add(target_row)
+        _apply_requirement_fields(target_row, req)
+        persisted.append(target_row)
 
     session.flush()
     return persisted

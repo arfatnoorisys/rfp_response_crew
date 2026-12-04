@@ -122,7 +122,7 @@ def test_tender_analysis_and_benchmarks_both_enforce_require_production_auth() -
     assert inspect.isfunction(ui_context.require_role_auth)
 
 
-def test_rbac_role_enforcement_and_fail_closed_production() -> None:
+def test_rbac_role_enforcement_and_fail_closed_production(isolated_env: None) -> None:
     """Admin, evaluator, user, and anonymous actors are enforced at service layer."""
     from datetime import date
     from decimal import Decimal

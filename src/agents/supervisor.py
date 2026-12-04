@@ -560,14 +560,17 @@ def _build_workflow_for_run(
                     "workflow_status": "checkpoint_1_approved",
                 }
 
-            approval = get_checkpoint_1_approval(active_session, run.id)
-            if run.status != "rejected" and (approval is None or approval.status != "rejected"):
+            rej_approval = get_checkpoint_1_approval(active_session, run.id)
+            if run.status != "rejected" and (
+                rej_approval is None or rej_approval.status != "rejected"
+            ):
                 raise ApprovalRequiredError(
                     f"Run {run.id} has no persisted rejection record for Checkpoint 1."
                 )
             return {
                 "checkpoint_1_decision": "rejected",
-                "checkpoint_1_actor": (approval.approved_by if approval else resume_actor) or "",
+                "checkpoint_1_actor": (rej_approval.approved_by if rej_approval else resume_actor)
+                or "",
                 "checkpoint_1_requirements_version": run.requirements_version or 1,
                 "workflow_stage": "checkpoint_1_rejected",
                 "workflow_status": "rejected",
@@ -1001,8 +1004,8 @@ def resume_checkpoint_1(
                 already_settled=True,
             )
     else:
-        approval = get_checkpoint_1_approval(session, run.id)
-        if run.status != "rejected" and (approval is None or approval.status != "rejected"):
+        rej_approval = get_checkpoint_1_approval(session, run.id)
+        if run.status != "rejected" and (rej_approval is None or rej_approval.status != "rejected"):
             raise ApprovalRequiredError(
                 f"Run {run.id} must be rejected via reject_checkpoint_1 before resuming."
             )

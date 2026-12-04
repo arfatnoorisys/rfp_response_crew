@@ -6,6 +6,7 @@ import csv
 import io
 import re
 from collections import Counter
+from typing import Literal
 
 import docx
 import openpyxl
@@ -110,6 +111,7 @@ def extract_pdf(document_id: str, data: bytes, *, max_pages: int = 500) -> Extra
             except Exception:
                 has_images = False
 
+            status: Literal["ok", "empty", "low_text", "likely_scanned", "error"]
             if non_ws_len == 0:
                 if has_images:
                     status = "likely_scanned"
@@ -211,7 +213,9 @@ def _extract_docx(document_id: str, data: bytes) -> ExtractionResult:
                 parts.append(" | ".join(cells))
 
     cleaned = clean_text("\n\n".join(parts))
-    status = "ok" if cleaned else "empty"
+    status: Literal["ok", "empty", "low_text", "likely_scanned", "error"] = (
+        "ok" if cleaned else "empty"
+    )
     warnings = [] if cleaned else ["DOCX document contains no extractable text."]
     page = ExtractedPage(
         document_id=document_id,
@@ -237,7 +241,9 @@ def _extract_csv(document_id: str, data: bytes) -> ExtractionResult:
     reader = csv.reader(io.StringIO(text_data))
     lines = [" | ".join(cell.strip() for cell in row) for row in reader if any(row)]
     cleaned = clean_text("\n".join(lines))
-    status = "ok" if cleaned else "empty"
+    status: Literal["ok", "empty", "low_text", "likely_scanned", "error"] = (
+        "ok" if cleaned else "empty"
+    )
     warnings = [] if cleaned else ["CSV file contains no rows."]
     page = ExtractedPage(
         document_id=document_id,
@@ -279,7 +285,9 @@ def _extract_xlsx(document_id: str, data: bytes) -> ExtractionResult:
         wb.close()
 
     cleaned = clean_text("\n\n".join(sheet_blocks))
-    status = "ok" if cleaned else "empty"
+    status: Literal["ok", "empty", "low_text", "likely_scanned", "error"] = (
+        "ok" if cleaned else "empty"
+    )
     warnings = [] if cleaned else ["XLSX workbook contains no cell values."]
     page = ExtractedPage(
         document_id=document_id,
@@ -302,7 +310,9 @@ def _extract_xlsx(document_id: str, data: bytes) -> ExtractionResult:
 def _extract_markdown(document_id: str, data: bytes) -> ExtractionResult:
     """Extract Markdown text."""
     cleaned = clean_text(data.decode("utf-8-sig"))
-    status = "ok" if cleaned else "empty"
+    status: Literal["ok", "empty", "low_text", "likely_scanned", "error"] = (
+        "ok" if cleaned else "empty"
+    )
     warnings = [] if cleaned else ["Markdown file is empty."]
     page = ExtractedPage(
         document_id=document_id,

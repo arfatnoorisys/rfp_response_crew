@@ -407,7 +407,7 @@ class ProviderRouter:
         if response_schema is not None and "structured_output" in output_data:
             structured = response_schema.model_validate(output_data["structured_output"])
         provider_val: ProviderName = (
-            step.model_provider if step.model_provider in ("gemini", "cloudflare") else "gemini"
+            "cloudflare" if step.model_provider == "cloudflare" else "gemini"
         )
         model_val = step.model_name or ""
         duration_ms = 0
