@@ -321,8 +321,10 @@ def test_unified_end_to_end_pause_restart_approve_parallel_and_crash_recovery() 
 
     # 2. Verify snapshot reflects paused Checkpoint 1 & waiting parallel branches
     with (
-        patch("src.agents.supervisor.open_checkpointer", side_effect=_cp),
-        patch("src.agents.supervisor.get_run_total_cost", return_value=Decimal("0.001000")),
+        patch("src.services.workflow_snapshot.open_checkpointer", side_effect=_cp),
+        patch(
+            "src.services.workflow_snapshot.get_run_total_cost", return_value=Decimal("0.001000")
+        ),
     ):
         with session_factory() as s:
             snap_paused = get_workflow_snapshot(s, run_id=p5_out.run_id, actor="alice@noorisys.com")
@@ -540,7 +542,7 @@ def test_ui_routes_and_live_graph_display_model() -> None:
     )
     settings = Settings(langfuse_base_url="https://cloud.langfuse.com")
     with (
-        patch("src.agents.supervisor.get_run_total_cost", return_value=Decimal("0.1234")),
+        patch("src.services.workflow_snapshot.get_run_total_cost", return_value=Decimal("0.1234")),
         session_factory() as s,
     ):
         snap = get_workflow_snapshot(

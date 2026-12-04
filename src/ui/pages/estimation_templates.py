@@ -10,6 +10,7 @@ import streamlit as st
 
 from src.database.session import session_scope
 from src.schemas.knowledge import EstimationTemplateCreate, EstimationTemplateItem
+from src.services.auth_service import ADMIN_ROLES
 from src.services.business_config import (
     activate_estimation_template,
     compute_deterministic_estimate,
@@ -21,6 +22,7 @@ from src.ui.context import (
     format_ui_error,
     get_cached_settings,
     is_database_configured,
+    require_role_auth,
     run_db_or_stop,
     try_get_storage,
 )
@@ -28,6 +30,11 @@ from src.ui.context import (
 st.caption("Configure versioned Modules × Roles × Hours + Contingency estimation templates.")
 
 settings = get_cached_settings()
+auth_ctx, oidc_claims = require_role_auth(
+    settings,
+    allowed_roles=ADMIN_ROLES,
+    resource_label="Estimation Templates",
+)
 if not is_database_configured(settings):
     st.warning("Database is not configured (`DATABASE_URL`).", icon=":material/database:")
     st.stop()
@@ -135,7 +142,14 @@ with st.container(border=True):
                 activate=activate_now,
             )
             with session_scope() as session:
-                saved = create_estimation_template(session, payload, storage=storage)
+                saved = create_estimation_template(
+                    session,
+                    payload,
+                    storage=storage,
+                    actor=auth_ctx.actor,
+                    settings=settings,
+                    oidc_claims=oidc_claims,
+                )
             st.success(f"Saved estimation template **{saved.name}** v{saved.version}.")
             st.rerun()
         except Exception as exc:
@@ -157,7 +171,13 @@ if templates:
                 if st.button("Activate", key=f"activate_est_{tmpl.id}"):
                     try:
                         with session_scope() as session:
-                            activate_estimation_template(session, UUID(str(tmpl.id)))
+                            activate_estimation_template(
+                                session,
+                                UUID(str(tmpl.id)),
+                                actor=auth_ctx.actor,
+                                settings=settings,
+                                oidc_claims=oidc_claims,
+                            )
                         st.rerun()
                     except Exception as exc:
                         st.error(format_ui_error(exc))

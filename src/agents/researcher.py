@@ -173,6 +173,8 @@ def run_researcher(
         approved_only=True,
         top_k_per_query=4,
         min_similarity=min_similarity,
+        run_id=run_id,
+        idempotency_prefix=idempotency_key,
     )
 
     if not passages:

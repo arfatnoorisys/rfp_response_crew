@@ -40,7 +40,11 @@ class Settings(BaseSettings):
     langfuse_secret_key: SecretStr | None = Field(default=None)
     langfuse_base_url: str | None = Field(default=None)
     langfuse_host: str | None = Field(default=None)
+    # Application Security & RBAC
     secret_key: SecretStr | None = Field(default=None)
+    admin_users: str = Field(default="")
+    evaluator_users: str = Field(default="")
+    oidc_role_claim: str = Field(default="roles")
 
     # Phase 4: Document processing, chunking, and multilingual embeddings
     embedding_model: str = Field(default="gemini-embedding-001")

@@ -65,6 +65,7 @@ class Run(UUIDPrimaryKeyMixin, TimestampMixin, Base):
         Index("ix_runs_created_at", "created_at"),
         Index("ix_runs_status", "status"),
         Index("ix_runs_tender_document_id", "tender_document_id"),
+        Index("ix_runs_created_by_tenant", "created_by", "tenant_id"),
         Index("ix_runs_langgraph_thread_id", "langgraph_thread_id", unique=True),
     )
 
@@ -75,6 +76,7 @@ class Run(UUIDPrimaryKeyMixin, TimestampMixin, Base):
         nullable=True,
     )
     created_by: Mapped[str | None] = mapped_column(String(255), nullable=True)
+    tenant_id: Mapped[str | None] = mapped_column(String(128), nullable=True)
     status: Mapped[str] = mapped_column(String(32), nullable=False, default="pending")
     language: Mapped[str] = mapped_column(String(8), nullable=False, default="en")
     tender_filename: Mapped[str] = mapped_column(String(512), nullable=False)

@@ -8,13 +8,14 @@ import pandas as pd
 import streamlit as st
 
 from src.database.session import session_scope
+from src.services.auth_service import BENCHMARK_ROLES
 from src.services.library_queries import list_benchmarks, list_tenders
 from src.ui.context import (
     format_language,
     format_ui_error,
     get_cached_settings,
     is_database_configured,
-    require_production_auth,
+    require_role_auth,
     run_db_or_stop,
     try_get_pipeline,
 )
@@ -27,14 +28,28 @@ st.warning(
 )
 
 settings = get_cached_settings()
-require_production_auth(settings, resource_label="Benchmark Management")
+auth_ctx, oidc_claims = require_role_auth(
+    settings,
+    allowed_roles=BENCHMARK_ROLES,
+    resource_label="Benchmark Management",
+)
 
 if not is_database_configured(settings):
     st.warning("Database is not configured (`DATABASE_URL`).", icon=":material/database:")
     st.stop()
 
 pipeline, storage_err = try_get_pipeline(settings)
-tenders, benchmarks = run_db_or_stop(lambda s: (list_tenders(s), list_benchmarks(s)))
+tenders, benchmarks = run_db_or_stop(
+    lambda s: (
+        list_tenders(s),
+        list_benchmarks(
+            s,
+            actor=auth_ctx.actor,
+            settings=settings,
+            oidc_claims=oidc_claims,
+        ),
+    )
+)
 tender_map = {t.id: f"{t.title} ({format_language(t.language)})" for t in tenders}
 tender_lang_map = {t.id: t.language for t in tenders}
 
@@ -90,6 +105,8 @@ with st.container(border=True):
                                 data=file_obj.getvalue(),
                                 metadata=payload,
                                 mime_type=file_obj.type,
+                                actor=auth_ctx.actor,
+                                oidc_claims=oidc_claims,
                             )
                     st.success(
                         f"Stored confidential benchmark **{doc.title}** (isolated from search)."

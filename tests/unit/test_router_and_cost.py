@@ -249,11 +249,15 @@ def test_router_respects_budget_before_calling_provider() -> None:
     """Router raises BudgetExceededError before making any paid provider call."""
     run_id = uuid4()
     session = MagicMock()
-    # First execute: FOR UPDATE lock; second execute: get_run_total_cost -> 3.00
+    # get_completed_step -> None, FOR UPDATE lock, existing -> None, get_run_total_cost -> 3.00
+    no_completed = MagicMock()
+    no_completed.scalar_one_or_none.return_value = None
     lock_res = MagicMock()
+    no_existing = MagicMock()
+    no_existing.scalar_one_or_none.return_value = None
     total_cost = MagicMock()
     total_cost.scalar_one.return_value = Decimal("3.000000")
-    session.execute.side_effect = [lock_res, total_cost]
+    session.execute.side_effect = [no_completed, lock_res, no_existing, total_cost]
 
     gem = _StubProvider("gemini", [LLMResponse(provider="gemini", model="m", content="hi")])
     router = ProviderRouter(providers={"gemini": gem})
@@ -263,41 +267,48 @@ def test_router_respects_budget_before_calling_provider() -> None:
             "writer",
             LLMRequest(user_prompt="draft"),
             run_id=run_id,
+            idempotency_key="writer-budget-test",
             session=session,
         )
     assert len(gem.calls) == 0
 
 
-def test_router_records_cost_even_without_idempotency_key() -> None:
-    """Calling invoke with session+run_id still persists cost when idempotency_key is omitted."""
+def test_router_requires_idempotency_key_for_tracked_calls() -> None:
+    """Tracked invoke calls with session+run_id must supply a deterministic idempotency_key."""
+    run_id = uuid4()
+    session = MagicMock()
+    gem = _StubProvider("gemini", [LLMResponse(provider="gemini", model="m", content="ok")])
+    router = ProviderRouter(providers={"gemini": gem})
+    with pytest.raises(ValueError, match="idempotency_key"):
+        router.invoke("writer", LLMRequest(user_prompt="draft"), run_id=run_id, session=session)
+    assert len(gem.calls) == 0
+
+
+def test_reserve_budget_step_prevents_overshoot_and_tracks_embedding_cost() -> None:
+    """Reservation blocks calls that would exceed $3.00 and counts embedding spend."""
+    from src.providers.cost_tracker import calculate_embedding_cost_usd, reserve_budget_step
+
     run_id = uuid4()
     session = MagicMock()
     lock_res = MagicMock()
-    total_zero = MagicMock()
-    total_zero.scalar_one.return_value = Decimal("0")
     no_existing = MagicMock()
     no_existing.scalar_one_or_none.return_value = None
-    total_after = MagicMock()
-    total_after.scalar_one.return_value = Decimal("0.001000")
-    session.execute.side_effect = [lock_res, total_zero, no_existing, total_after]
-    session.get.return_value = None
+    near_cap = MagicMock()
+    near_cap.scalar_one.return_value = Decimal("2.995000")
+    session.execute.side_effect = [lock_res, no_existing, near_cap]
 
-    gem = _StubProvider(
-        "gemini",
-        [
-            LLMResponse(
-                provider="gemini",
-                model="gemini-2.5-flash",
-                content="ok",
-                usage=TokenUsage(input_tokens=100, output_tokens=100, total_tokens=200),
-            )
-        ],
-    )
-    router = ProviderRouter(providers={"gemini": gem})
-    resp = router.invoke("writer", LLMRequest(user_prompt="draft"), run_id=run_id, session=session)
+    with pytest.raises(BudgetExceededError, match="would exceed"):
+        reserve_budget_step(
+            session,
+            run_id=run_id,
+            agent_name="writer",
+            step_name="draft",
+            idempotency_key="writer:v1",
+            estimated_cost_usd=Decimal("0.010000"),
+        )
 
-    assert resp.content == "ok"
-    session.add.assert_called_once()
+    embed_cost = calculate_embedding_cost_usd(["Search query for case studies" * 10])
+    assert embed_cost > Decimal("0")
 
 
 def test_record_step_cost_inserts_new_step_and_updates_run_total() -> None:

@@ -31,5 +31,8 @@ jobs:
       - name: Ruff format check
         run: uv run ruff format --check .
 
+      - name: Type check (mypy)
+        run: uv run --with mypy mypy
+
       - name: Run tests
         run: uv run pytest

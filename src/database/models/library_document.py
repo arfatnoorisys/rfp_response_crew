@@ -44,6 +44,10 @@ class LibraryDocument(UUIDPrimaryKeyMixin, TimestampMixin, Base):
             name="valid_ingestion_status",
         ),
         CheckConstraint("version >= 1", name="positive_version"),
+        CheckConstraint(
+            "visibility IN ('private', 'tenant_shared', 'benchmark_restricted', 'quarantined')",
+            name="valid_visibility",
+        ),
         Index("ix_library_documents_type_language", "document_type", "language"),
         Index(
             "ix_library_documents_classification_status",
@@ -52,9 +56,14 @@ class LibraryDocument(UUIDPrimaryKeyMixin, TimestampMixin, Base):
             "ingestion_status",
         ),
         Index("ix_library_documents_associated_tender", "associated_tender_id"),
+        Index("ix_library_documents_owner_tenant", "created_by", "tenant_id"),
+        Index("ix_library_documents_visibility", "visibility"),
     )
 
     title: Mapped[str] = mapped_column(String(512), nullable=False)
+    created_by: Mapped[str | None] = mapped_column(String(255), nullable=True)
+    tenant_id: Mapped[str | None] = mapped_column(String(128), nullable=True)
+    visibility: Mapped[str] = mapped_column(String(32), nullable=False, default="private")
     document_type: Mapped[str] = mapped_column(String(32), nullable=False)
     data_classification: Mapped[str] = mapped_column(
         String(32), nullable=False, default="production"

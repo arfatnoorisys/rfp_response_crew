@@ -133,13 +133,15 @@ Do not introduce Dockerfiles or Docker Compose configuration. Render uses `.pyth
 
 ## 13. Current Implementation Status
 
-- **Active Phase**: Phase 5 (Requirements Analyst & Minimal Deterministic Supervisor) — *Implemented on `feature/phase-5-requirements-analyst`*.
-- **Implemented**:
-  - **Phase 1**: Repository structure (`src/`), Python 3.12 + `uv` environment, `.env` / `.env.example` + Pydantic Settings, minimal Streamlit bootstrap (`app.py` -> `src/ui/app.py`), `pytest` suite, Ruff config, GitHub Actions CI, and official engineering skills.
-  - **Phase 2**: Neon PostgreSQL + `pgvector` (`vector` extension enabled), SQLAlchemy 2.x engine/session lifecycle (`src/database/`), Alembic migration infrastructure (`alembic/`), application tables, official `langgraph-checkpoint-postgres` (`PostgresSaver`) persistence with strict Msgpack deserialization, and `boto3` S3-compatible storage client (`src/storage/`).
-  - **Phase 3**: AI provider abstraction (`src/providers/`), Google Gemini adapter (`langchain-google-genai`), Cloudflare Workers AI adapter (`httpx`), central `ProviderRouter` with initial agent assignments, bounded retries, opt-in fallback, and `run_steps` `Decimal` cost tracking with USD 3.00 per-run budget enforcement.
-  - **Phase 4**: Reusable file validation (`src/services/file_validation.py`), PDF/DOCX/CSV/XLSX/Markdown extraction & cleaning (`src/services/extraction.py`), heading- and page-aware chunking (`src/services/chunking.py`), `gemini-embedding-001` multilingual embeddings (`src/providers/embeddings.py`), document pipeline with S3 + pgvector + embedding reuse (`src/services/document_pipeline.py`), bilingual retrieval with strict benchmark/tender/archive isolation (`src/services/retrieval.py`), business configuration (`src/services/business_config.py`), and 8-page Streamlit Knowledge Library workspace (`src/ui/pages/`).
-- **Not Yet Implemented**: Remaining Phase 5–13 features (six AI agents, LangGraph workflow graph, Langfuse tracing, and `.docx` export).
+- **Active Phase**: Audit Remediation & Pre-Deployment Hardening (Phases 1–11 implemented; Phases 12–13 in verification).
+- **Implemented & Unit-Tested**:
+  - **Phases 1–4**: Modular monolith (`src/`), Python 3.12 + `uv`, Pydantic Settings, Neon PostgreSQL + `pgvector`, Alembic migrations, `PostgresSaver` checkpointing, S3-compatible storage, Gemini + Cloudflare Workers AI providers, Knowledge Library & multilingual embeddings.
+  - **Phases 5–6**: Requirements Analyst (`v3` prompt & 4-page/10k-char batching), deterministic Supervisor, Human Checkpoint 1 `interrupt` / `Command(resume=...)`, Langfuse Cloud tracing with metadata/secret redaction.
+  - **Phases 7–8**: Parallel Researcher (`pgvector` RAG) & deterministic `Decimal` Estimator with `join_research_and_estimation` & crash recovery.
+  - **Phases 9–11**: Writer (9-section EN/FR proposals), Compliance Reviewer (`MAX_CORRECTION_CYCLES = 2`), Human Checkpoint 2 approval, controlled `.docx` export, RBAC (`src/services/auth_service.py`), ownership/tenant isolation, and atomic USD 3.00 budget reservation.
+- **Pending Live Verification / Next Phases**:
+  - Live 6-tender Analyst `v3` benchmark re-run (previous `v2` had `39.97%` false requirement rate vs $\le 5\%$ target and `11.11%` Gov Portal annex coverage).
+  - Live 6-tender E2E Phases 9–11 benchmark run, isolated integration suite execution, and Render production deployment (Phase 13).
 
 ## 14. Explicit Out-of-Scope Items
 

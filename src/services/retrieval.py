@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import time
+from decimal import Decimal
 from uuid import UUID
 
 from sqlalchemy import select
@@ -13,6 +14,12 @@ from src.database.models.evidence_item import EvidenceItem as EvidenceItemORM
 from src.database.models.library_chunk import LibraryChunk
 from src.database.models.library_document import LibraryDocument
 from src.database.models.run import Run
+from src.providers.cost_tracker import (
+    DEFAULT_RUN_BUDGET_USD,
+    calculate_embedding_cost_usd,
+    record_step_cost,
+    reserve_budget_step,
+)
 from src.providers.embeddings import EmbeddingProvider, GeminiEmbeddingProvider
 from src.schemas.evidence import ResearchResult
 from src.schemas.knowledge import (
@@ -150,14 +157,49 @@ class RetrievalService:
         approved_only: bool = True,
         top_k_per_query: int = 4,
         min_similarity: float = 0.35,
+        run_id: UUID | None = None,
+        idempotency_prefix: str | None = None,
+        budget_usd: Decimal = DEFAULT_RUN_BUDGET_USD,
     ) -> tuple[list[RetrievedPassage], int]:
         """Batch-embed multiple targeted queries and return deduplicated passages + duration_ms."""
         cleaned = [q.strip() for q in queries if q and q.strip()]
         if not cleaned or (not include_production and not include_synthetic):
             return [], 0
 
+        embed_cost = calculate_embedding_cost_usd(cleaned)
+        embed_key = (
+            f"{idempotency_prefix}:embeddings"
+            if idempotency_prefix
+            else (f"researcher:{run_id}:embeddings" if run_id else None)
+        )
+        if run_id is not None and embed_key is not None:
+            reserve_budget_step(
+                session,
+                run_id=run_id,
+                agent_name="researcher",
+                step_name="embed_queries",
+                idempotency_key=embed_key,
+                estimated_cost_usd=embed_cost,
+                budget_usd=budget_usd,
+                lock_row=True,
+            )
+
         t0 = time.perf_counter()
         vectors = [self._embedder.embed_query(q) for q in cleaned]
+
+        if run_id is not None and embed_key is not None:
+            record_step_cost(
+                session,
+                run_id=run_id,
+                agent_name="researcher",
+                step_name="embed_queries",
+                idempotency_key=embed_key,
+                status="completed",
+                provider="gemini",
+                model=getattr(self._embedder, "model_name", "gemini-embedding-001"),
+                cost_usd=embed_cost,
+                duration_ms=int((time.perf_counter() - t0) * 1000),
+            )
 
         best_by_chunk: dict[UUID, RetrievedPassage] = {}
         for vec in vectors:

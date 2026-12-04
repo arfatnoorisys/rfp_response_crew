@@ -258,3 +258,72 @@ def test_analyst_french_and_empty_pages_validation() -> None:
     assert res.detected_language == "fr"
     assert res.requirements[0].language == "fr"
     assert "agrément BCEAO" in res.requirements[0].text
+
+
+def test_analyst_v3_annex_coverage_and_near_duplicate_merge() -> None:
+    """Analyst v3 uses 4-page batching, preserves Annex C items, and merges near-duplicates."""
+    from src.agents.analyst import ANALYST_PROMPT_VERSION
+
+    assert ANALYST_PROMPT_VERSION == "v3"
+    pages = [_page(i, f"Page {i} standard scope text.") for i in range(1, 6)]
+    pages.append(
+        _page(
+            6,
+            "Annex C: Solution must integrate with National Identity Verification API.",
+        )
+    )
+
+    b0 = _BatchAnalysisOutput(
+        detected_language="en",
+        requirements=[
+            _BatchRequirementItem(
+                local_id="B0-1",
+                text="Solution must support role-based access control for all portal users.",
+                source_page=4,
+                priority=RequirementPriority.MUST,
+                category="Security",
+            )
+        ],
+    )
+    b1 = _BatchAnalysisOutput(
+        detected_language="en",
+        requirements=[
+            _BatchRequirementItem(
+                local_id="B1-1",
+                text="Solution must support role-based access control for portal users",
+                source_page=5,
+                priority=RequirementPriority.MUST,
+                category="Security",
+            ),
+            _BatchRequirementItem(
+                local_id="B1-2",
+                text="Solution must integrate with National Identity Verification API.",
+                source_page=6,
+                source_section="Annex C",
+                priority=RequirementPriority.MUST,
+                category="Integration",
+            ),
+        ],
+    )
+    router = MagicMock()
+    router.invoke.side_effect = [
+        LLMResponse(
+            provider="gemini", model="gemini-2.5-flash", content="{}", structured_output=b0
+        ),
+        LLMResponse(
+            provider="gemini", model="gemini-2.5-flash", content="{}", structured_output=b1
+        ),
+    ]
+
+    result = analyze_tender_pages(
+        tender_document_id=uuid4(),
+        pages=pages,
+        router=router,
+        language_hint="en",
+    )
+    # 6 pages with default max_pages_per_batch=4 -> 2 batches
+    assert router.invoke.call_count == 2
+    assert len(result.requirements) == 2
+    assert result.requirements[0].source_pages == [4, 5]
+    assert result.requirements[1].source_section == "Annex C"
+    assert result.requirements[1].source_page == 6

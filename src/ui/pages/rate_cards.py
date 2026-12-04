@@ -11,12 +11,14 @@ import streamlit as st
 
 from src.database.session import session_scope
 from src.schemas.knowledge import DEFAULT_RATE_CARD_ROLES, RateCardCreate, RateCardEntry
+from src.services.auth_service import ADMIN_ROLES
 from src.services.business_config import activate_rate_card, create_rate_card, list_rate_cards
 from src.ui.context import (
     DATE_FORMAT,
     format_ui_error,
     get_cached_settings,
     is_database_configured,
+    require_role_auth,
     run_db_or_stop,
     try_get_storage,
 )
@@ -24,6 +26,11 @@ from src.ui.context import (
 st.caption("Manage role-based hourly USD rate cards with effective dates and versioning.")
 
 settings = get_cached_settings()
+auth_ctx, oidc_claims = require_role_auth(
+    settings,
+    allowed_roles=ADMIN_ROLES,
+    resource_label="Rate Card Management",
+)
 if not is_database_configured(settings):
     st.warning("Database is not configured (`DATABASE_URL`).", icon=":material/database:")
     st.stop()
@@ -85,7 +92,14 @@ with st.container(border=True):
                 activate=activate_now,
             )
             with session_scope() as session:
-                card = create_rate_card(session, payload, storage=storage)
+                card = create_rate_card(
+                    session,
+                    payload,
+                    storage=storage,
+                    actor=auth_ctx.actor,
+                    settings=settings,
+                    oidc_claims=oidc_claims,
+                )
             st.success(f"Saved rate card v{card.version} (`{card.status}`).")
             st.rerun()
         except Exception as exc:
@@ -109,7 +123,13 @@ if cards:
                 if st.button("Activate this version", key=f"activate_rc_{card.id}"):
                     try:
                         with session_scope() as session:
-                            activate_rate_card(session, UUID(str(card.id)))
+                            activate_rate_card(
+                                session,
+                                UUID(str(card.id)),
+                                actor=auth_ctx.actor,
+                                settings=settings,
+                                oidc_claims=oidc_claims,
+                            )
                         st.rerun()
                     except Exception as exc:
                         st.error(format_ui_error(exc))

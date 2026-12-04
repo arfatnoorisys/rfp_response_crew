@@ -27,7 +27,7 @@ from src.storage.s3 import S3Storage
 def main() -> None:
     """Execute Phase 5 analysis and post-hoc benchmark evaluation for all registered tenders."""
     parser = argparse.ArgumentParser()
-    parser.add_argument("--version", default="v1", choices=["v1", "v2"])
+    parser.add_argument("--version", default="v3", choices=["v1", "v2", "v3"])
     parser.add_argument("--out", default="docs/research/phase-5-eval-results.json")
     args = parser.parse_args()
 

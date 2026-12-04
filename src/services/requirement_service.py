@@ -90,13 +90,16 @@ def list_runs_for_user(
     session: Session,
     *,
     created_by: str | None = None,
+    tenant_id: str | None = None,
     tender_document_id: UUID | None = None,
     limit: int = 50,
 ) -> list[Run]:
-    """Return tender runs ordered newest-first, scoped to created_by when provided."""
+    """Return tender runs ordered newest-first, scoped to created_by/tenant_id when provided."""
     stmt = select(Run)
     if created_by:
         stmt = stmt.where(Run.created_by == created_by)
+    if tenant_id:
+        stmt = stmt.where(Run.tenant_id == tenant_id)
     if tender_document_id is not None:
         stmt = stmt.where(Run.tender_document_id == tender_document_id)
     stmt = stmt.order_by(Run.created_at.desc()).limit(limit)
@@ -108,10 +111,13 @@ def get_run_for_user(
     run_id: UUID,
     *,
     created_by: str | None = None,
+    tenant_id: str | None = None,
 ) -> Run | None:
-    """Return a single Run if it exists and belongs to created_by (when scoped)."""
+    """Return a single Run if it exists and belongs to created_by/tenant_id (when scoped)."""
     run = session.get(Run, run_id)
     if run is None:
+        return None
+    if tenant_id and run.tenant_id and run.tenant_id != tenant_id:
         return None
     if created_by and run.created_by and run.created_by != created_by:
         return None

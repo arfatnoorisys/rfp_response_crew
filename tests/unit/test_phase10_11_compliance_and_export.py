@@ -678,7 +678,7 @@ def test_langgraph_correction_loop_checkpoint_2_resume_and_export() -> None:
             "src.services.proposal_approval_service.get_active_proposal_approval",
             side_effect=_get_cp2,
         ),
-        patch("src.agents.supervisor.get_active_proposal_approval", side_effect=_get_cp2),
+        patch("src.services.workflow_snapshot.get_active_proposal_approval", side_effect=_get_cp2),
         patch(
             "src.services.proposal_approval_service.invalidate_proposal_approvals",
             side_effect=lambda _s, *, run_id, reason="": [
@@ -692,6 +692,10 @@ def test_langgraph_correction_loop_checkpoint_2_resume_and_export() -> None:
         patch(
             "src.services.proposal_export_service.list_proposal_exports",
             side_effect=lambda _s, _r: [],
+        ),
+        patch(
+            "src.services.workflow_snapshot.list_proposal_exports",
+            side_effect=lambda _s, _r: [_to_export_record(e) for e in exports_store],
         ),
         patch(
             "src.agents.supervisor.list_proposal_exports",

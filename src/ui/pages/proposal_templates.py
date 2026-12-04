@@ -8,6 +8,7 @@ import streamlit as st
 
 from src.database.session import session_scope
 from src.schemas.knowledge import DEFAULT_PROPOSAL_SECTIONS, ProposalTemplateCreate
+from src.services.auth_service import ADMIN_ROLES
 from src.services.business_config import (
     activate_proposal_template,
     create_proposal_template,
@@ -17,6 +18,7 @@ from src.ui.context import (
     format_ui_error,
     get_cached_settings,
     is_database_configured,
+    require_role_auth,
     run_db_or_stop,
     try_get_storage,
 )
@@ -24,6 +26,11 @@ from src.ui.context import (
 st.caption("Upload, preview, activate, and version the fixed-section proposal template.")
 
 settings = get_cached_settings()
+auth_ctx, oidc_claims = require_role_auth(
+    settings,
+    allowed_roles=ADMIN_ROLES,
+    resource_label="Proposal Templates",
+)
 if not is_database_configured(settings):
     st.warning("Database is not configured (`DATABASE_URL`).", icon=":material/database:")
     st.stop()
@@ -54,6 +61,9 @@ if submitted:
                 filename=uploaded.name if uploaded else None,
                 file_bytes=uploaded.getvalue() if uploaded else None,
                 storage=storage,
+                actor=auth_ctx.actor,
+                settings=settings,
+                oidc_claims=oidc_claims,
             )
         st.success(f"Saved proposal template **{tmpl.name}** v{tmpl.version}.")
         st.rerun()
@@ -76,7 +86,13 @@ if templates:
                 if st.button("Activate", key=f"activate_prop_{tmpl.id}"):
                     try:
                         with session_scope() as session:
-                            activate_proposal_template(session, UUID(str(tmpl.id)))
+                            activate_proposal_template(
+                                session,
+                                UUID(str(tmpl.id)),
+                                actor=auth_ctx.actor,
+                                settings=settings,
+                                oidc_claims=oidc_claims,
+                            )
                         st.rerun()
                     except Exception as exc:
                         st.error(format_ui_error(exc))

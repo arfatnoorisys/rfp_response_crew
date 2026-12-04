@@ -466,7 +466,7 @@ def test_recovery_after_model_response_before_persistence_avoids_repeat_paid_cal
         patch("src.providers.router.get_completed_step", side_effect=_fake_get_completed),
         patch("src.agents.supervisor._count_run_steps", return_value=0),
         patch("src.agents.supervisor.check_run_budget", return_value=Decimal("3.000000")),
-        patch("src.providers.router.check_run_budget", return_value=Decimal("3.000000")),
+        patch("src.providers.router.reserve_budget_step", return_value=(MagicMock(), False)),
         patch("src.agents.supervisor.get_run_total_cost", return_value=Decimal("0.000155")),
         patch("src.agents.supervisor.reserve_run_step"),
         patch("src.agents.supervisor.record_step_cost", side_effect=_fake_record_step),
