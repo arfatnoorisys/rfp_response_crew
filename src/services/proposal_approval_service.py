@@ -384,7 +384,7 @@ def load_verified_checkpoint_2_context(
         raise ApprovalRequiredError(f"Run {run_id} was not found.")
     if run.status == "rejected":
         raise ApprovalRequiredError(f"Run {run_id} was rejected and cannot be exported.")
-    authorize_run_actor(run, actor=actor, require_actor=bool(run.created_by))
+    authorize_run_actor(run, actor=actor, require_actor=True)
 
     approval = get_active_proposal_approval(session, run_id)
     if approval is None or not approval.is_active or approval.decision != "approved":

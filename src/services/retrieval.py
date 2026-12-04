@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import time
+from collections.abc import Mapping
 from decimal import Decimal
+from typing import Any
 from uuid import UUID
 
 from sqlalchemy import select
@@ -28,6 +30,7 @@ from src.schemas.knowledge import (
     LanguageCode,
     RetrievedPassage,
 )
+from src.services.library_queries import _apply_document_access_filter
 
 
 class RetrievalService:
@@ -53,6 +56,10 @@ class RetrievalService:
         include_synthetic: bool = False,
         approved_only: bool = True,
         top_k: int = 5,
+        actor: str | None = None,
+        tenant_id: str | None = None,
+        settings: Settings | None = None,
+        oidc_claims: Mapping[str, Any] | None = None,
     ) -> list[RetrievedPassage]:
         distance_expr = LibraryChunk.embedding.cosine_distance(query_vector)
 
@@ -69,12 +76,20 @@ class RetrievalService:
                 LibraryDocument.document_type.in_(RETRIEVAL_ELIGIBLE_CATEGORIES),
                 LibraryDocument.data_classification.in_(RETRIEVAL_ELIGIBLE_CLASSIFICATIONS),
                 LibraryDocument.data_classification.in_(allowed_classifications),
+                LibraryDocument.visibility.notin_(("quarantined", "benchmark_restricted")),
                 LibraryDocument.approval_status != "archived",
                 LibraryDocument.ingestion_status != "archived",
                 LibraryDocument.is_latest.is_(True),
                 LibraryChunk.embedding.is_not(None),
                 LibraryChunk.embedding_dimensions == self._embedder.dimensions,
             )
+        )
+        stmt = _apply_document_access_filter(
+            stmt,
+            actor=actor,
+            tenant_id=tenant_id,
+            settings=settings or self._settings,
+            oidc_claims=oidc_claims,
         )
 
         if approved_only:
@@ -125,6 +140,10 @@ class RetrievalService:
         include_synthetic: bool = False,
         approved_only: bool = True,
         top_k: int = 5,
+        actor: str | None = None,
+        tenant_id: str | None = None,
+        settings: Settings | None = None,
+        oidc_claims: Mapping[str, Any] | None = None,
     ) -> list[RetrievedPassage]:
         """Search indexed chunks while excluding benchmarks, tenders, and archived documents."""
         cleaned_query = query.strip()
@@ -143,6 +162,10 @@ class RetrievalService:
             include_synthetic=include_synthetic,
             approved_only=approved_only,
             top_k=top_k,
+            actor=actor,
+            tenant_id=tenant_id,
+            settings=settings,
+            oidc_claims=oidc_claims,
         )
 
     def search_many(

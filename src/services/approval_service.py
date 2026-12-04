@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 from datetime import UTC, datetime
 from typing import Any
 from uuid import UUID
@@ -10,11 +11,13 @@ from pydantic import BaseModel, Field, field_validator
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
+from src.config import Settings
 from src.database.models.approval import Approval
 from src.database.models.requirement import Requirement as RequirementORM
 from src.database.models.run import Run
 from src.observability.langfuse_client import record_checkpoint_event
 from src.schemas.requirement import RequirementPriority
+from src.services.auth_service import ADMIN_ROLES, resolve_auth_context
 
 CHECKPOINT_1_TYPE = "compliance_matrix"
 
@@ -68,18 +71,41 @@ def authorize_run_actor(
     *,
     actor: str | None,
     require_actor: bool = True,
+    settings: Settings | None = None,
+    oidc_claims: Mapping[str, Any] | None = None,
+    tenant_id: str | None = None,
+    allow_admin: bool = True,
 ) -> str:
     """Verify that actor is authenticated (when required) and authorized for this run."""
     cleaned = (actor or "").strip()
     if require_actor and not cleaned:
         raise ApprovalAuthorizationError("An authenticated user identity is required.")
-    if run.created_by and cleaned and run.created_by != cleaned:
+
+    ctx = resolve_auth_context(
+        cleaned or None,
+        settings=settings,
+        oidc_claims=oidc_claims,
+        tenant_id=tenant_id,
+    )
+    is_admin = allow_admin and bool(ctx.roles & ADMIN_ROLES)
+
+    if ctx.tenant_id and run.tenant_id and run.tenant_id != ctx.tenant_id and not is_admin:
         raise ApprovalAuthorizationError(
-            f"User '{cleaned}' is not authorized to modify or approve run {run.id}."
+            f"User '{cleaned}' is not authorized to access run {run.id} across tenants."
         )
-    if run.created_by and not cleaned:
+
+    if run.created_by:
+        if not cleaned:
+            raise ApprovalAuthorizationError(
+                f"Run {run.id} requires authenticated owner '{run.created_by}'."
+            )
+        if run.created_by != cleaned and not is_admin:
+            raise ApprovalAuthorizationError(
+                f"User '{cleaned}' is not authorized to modify or approve run {run.id}."
+            )
+    elif require_actor and settings is not None and settings.is_production and not is_admin:
         raise ApprovalAuthorizationError(
-            f"Run {run.id} requires authenticated owner '{run.created_by}'."
+            f"Unowned run {run.id} requires administrator authorization in production."
         )
     return cleaned
 

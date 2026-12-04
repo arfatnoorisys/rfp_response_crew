@@ -15,6 +15,7 @@ from src.ui.context import (
     format_ui_error,
     get_cached_settings,
     is_database_configured,
+    require_production_auth,
     run_db_or_stop,
     try_get_pipeline,
 )
@@ -24,6 +25,7 @@ st.caption(
 )
 
 settings = get_cached_settings()
+auth_actor = require_production_auth(settings, resource_label="Document management")
 if not is_database_configured(settings):
     st.warning("Database is not configured (`DATABASE_URL`).", icon=":material/database:")
     st.stop()
@@ -32,7 +34,14 @@ pipeline, storage_err = try_get_pipeline(settings)
 
 search_query = st.text_input("Search by title or filename", key="mgmt_search")
 docs = run_db_or_stop(
-    lambda s: list_documents(s, search_text=search_query, include_benchmarks=False, limit=200)
+    lambda s: list_documents(
+        s,
+        search_text=search_query,
+        include_benchmarks=False,
+        limit=200,
+        actor=auth_actor,
+        settings=settings,
+    )
 )
 
 if not docs:

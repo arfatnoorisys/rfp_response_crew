@@ -1,5 +1,6 @@
 """Typed application configuration using Pydantic Settings and python-dotenv."""
 
+from decimal import Decimal
 from typing import Literal
 
 from dotenv import load_dotenv
@@ -52,6 +53,8 @@ class Settings(BaseSettings):
     chunk_size_chars: int = Field(default=1200, ge=200, le=8000)
     chunk_overlap_chars: int = Field(default=200, ge=0, le=2000)
     max_upload_size_mb: int = Field(default=50, ge=1, le=250)
+    max_run_budget_usd: Decimal = Field(default=Decimal("3.00"), ge=Decimal("0.01"))
+    max_run_steps: int = Field(default=40, ge=1, le=200)
 
     @property
     def is_production(self) -> bool:

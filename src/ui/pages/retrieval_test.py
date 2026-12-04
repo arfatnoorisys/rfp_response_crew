@@ -11,6 +11,7 @@ from src.ui.context import (
     get_cached_settings,
     get_retrieval_service,
     is_database_configured,
+    require_production_auth,
 )
 from src.ui.upload_helpers import language_filter_label
 
@@ -20,6 +21,7 @@ st.caption(
 )
 
 settings = get_cached_settings()
+auth_actor = require_production_auth(settings, resource_label="Retrieval testing")
 if not is_database_configured(settings):
     st.warning("Database is not configured (`DATABASE_URL`).", icon=":material/database:")
     st.stop()
@@ -85,6 +87,8 @@ if run_search:
                         include_synthetic=include_synth,
                         approved_only=False,
                         top_k=int(top_k),
+                        actor=auth_actor,
+                        settings=settings,
                     )
             if not results:
                 st.info("No matching passages found.")

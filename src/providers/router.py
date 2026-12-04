@@ -33,11 +33,12 @@ from src.providers.cost_tracker import (
     DEFAULT_MODEL_PRICING,
     DEFAULT_RUN_BUDGET_USD,
     ModelPricing,
-    calculate_cost_usd,
     estimate_max_request_cost_usd,
     get_completed_step,
+    get_run_total_cost,
     record_step_cost,
     reserve_budget_step,
+    resolve_step_cost,
 )
 from src.providers.gemini import GeminiProvider
 
@@ -84,6 +85,7 @@ class ProviderRouter:
         retry_backoff_seconds: float = 0.5,
         enable_fallback: bool = False,
         budget_usd: Decimal = DEFAULT_RUN_BUDGET_USD,
+        max_steps: int | None = 40,
         sleep_fn: Callable[[float], None] = time.sleep,
         langfuse_client: Any = None,
     ) -> None:
@@ -96,6 +98,7 @@ class ProviderRouter:
         self._retry_backoff_seconds = max(0.0, retry_backoff_seconds)
         self._enable_fallback = enable_fallback
         self._budget_usd = budget_usd
+        self._max_steps = max_steps
         self._sleep_fn = sleep_fn
         self._langfuse_client = langfuse_client
 
@@ -107,7 +110,8 @@ class ProviderRouter:
         routes: Mapping[str, AgentRoute] | None = None,
         enable_fallback: bool = False,
         max_retries: int = 2,
-        budget_usd: Decimal = DEFAULT_RUN_BUDGET_USD,
+        budget_usd: Decimal | None = None,
+        max_steps: int | None = None,
         langfuse_client: Any = None,
     ) -> ProviderRouter:
         """Build a ProviderRouter from typed application Settings."""
@@ -131,7 +135,8 @@ class ProviderRouter:
             routes=routes,
             enable_fallback=enable_fallback,
             max_retries=max_retries,
-            budget_usd=budget_usd,
+            budget_usd=budget_usd if budget_usd is not None else settings.max_run_budget_usd,
+            max_steps=max_steps if max_steps is not None else settings.max_run_steps,
             langfuse_client=resolved_langfuse,
         )
 
@@ -188,6 +193,7 @@ class ProviderRouter:
                 idempotency_key=effective_key,
                 estimated_cost_usd=reserved_cost,
                 budget_usd=self._budget_usd,
+                max_steps=self._max_steps,
                 lock_row=lock_budget_check,
             )
 
@@ -270,10 +276,11 @@ class ProviderRouter:
                     )
                     raise
 
-            cost_usd = calculate_cost_usd(
+            cost_usd, cost_status = resolve_step_cost(
                 response.provider,
                 response.model,
                 response.usage,
+                estimated_cost_usd=reserved_cost,
                 pricing=self._pricing,
             )
             if lf_gen is not None:
@@ -290,6 +297,7 @@ class ProviderRouter:
                     cost_details={"total": float(cost_usd)},
                     metadata={
                         "status": "completed",
+                        "cost_status": cost_status,
                         "provider": response.provider,
                         "duration_ms": response.duration_ms,
                         "attempt_number": attempts,
@@ -298,7 +306,11 @@ class ProviderRouter:
                 )
 
         if session is not None and run_id is not None and effective_key:
-            output_payload: dict[str, object] = {"content": response.content}
+            output_payload: dict[str, object] = {
+                "content": response.content,
+                "cost_status": cost_status,
+                "reserved_cost_usd": str(reserved_cost),
+            }
             if response.structured_output is not None:
                 output_payload["structured_output"] = response.structured_output.model_dump(
                     mode="json"
@@ -318,6 +330,10 @@ class ProviderRouter:
                 attempt_number=attempts,
                 output_data=output_payload,
             )
+            if cost_usd > reserved_cost:
+                post_total = get_run_total_cost(session, run_id)
+                if post_total > self._budget_usd:
+                    output_payload["budget_exceeded_after_call"] = True
 
         return response
 
