@@ -49,6 +49,10 @@ class Run(UUIDPrimaryKeyMixin, TimestampMixin, Base):
             "'partial_completed', 'completed', 'failed', 'retry_required')",
             name="valid_parallel_execution_status",
         ),
+        CheckConstraint(
+            "writer_status IN ('pending', 'running', 'completed', 'failed', 'retry_required')",
+            name="valid_writer_status",
+        ),
         Index("ix_runs_created_at", "created_at"),
         Index("ix_runs_status", "status"),
         Index("ix_runs_tender_document_id", "tender_document_id"),
@@ -85,6 +89,9 @@ class Run(UUIDPrimaryKeyMixin, TimestampMixin, Base):
     estimation_result: Mapped[dict[str, Any] | None] = mapped_column(JSONB, nullable=True)
     research_error: Mapped[str | None] = mapped_column(Text, nullable=True)
     estimation_error: Mapped[str | None] = mapped_column(Text, nullable=True)
+    writer_status: Mapped[str] = mapped_column(String(32), nullable=False, default="pending")
+    writer_error: Mapped[str | None] = mapped_column(Text, nullable=True)
+    proposal_draft: Mapped[dict[str, Any] | None] = mapped_column(JSONB, nullable=True)
     error_message: Mapped[str | None] = mapped_column(Text, nullable=True)
     started_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     completed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)

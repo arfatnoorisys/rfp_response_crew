@@ -20,6 +20,7 @@ from sqlalchemy.orm import Session
 from src.agents.analyst import ANALYST_PROMPT_VERSION, analyze_tender_pages
 from src.agents.estimator import ESTIMATOR_VERSION, EstimatorError, run_estimator
 from src.agents.researcher import RESEARCHER_VERSION, ResearcherError, run_researcher
+from src.agents.writer import WriterError
 from src.config import Settings
 from src.database.checkpoint import open_checkpointer
 from src.database.models.library_document import LibraryDocument
@@ -35,6 +36,7 @@ from src.observability.langfuse_client import (
     get_run_trace_url,
     observe_run_stage,
     record_checkpoint_event,
+    redact_string,
 )
 from src.providers.base import BudgetExceededError, ProviderError
 from src.providers.cost_tracker import (
@@ -49,6 +51,7 @@ from src.providers.router import ProviderRouter
 from src.schemas.analysis_result import TenderAnalysisResult
 from src.schemas.estimate import EstimateResult
 from src.schemas.evidence import ResearchResult
+from src.schemas.proposal import ProposalDraft
 from src.services.approval_service import (
     ApprovalRequiredError,
     authorize_run_actor,
@@ -67,6 +70,14 @@ from src.services.pdf_service import (
     PDFExtractionError,
     TenderPDFExtraction,
     load_and_extract_tender_pdf,
+)
+from src.services.proposal_service import (
+    ProposalPrerequisiteError,
+    build_writer_input,
+    compute_writer_idempotency_key,
+    generate_proposal_draft,
+    load_proposal_draft,
+    resolve_writer_step_key,
 )
 from src.services.requirement_service import load_analysis_result, save_analysis_result
 from src.services.retrieval import RetrievalService, load_research_result, save_research_result
@@ -102,12 +113,19 @@ def _sanitize_run_error(exc: Exception) -> str:
         return "Tender PDF validation or extraction failed."
     if isinstance(exc, ProviderError):
         return "AI provider request failed; you can safely resume this run."
-    if isinstance(exc, ApprovalRequiredError):
-        return str(exc)
-    if isinstance(exc, (EstimatorConfigError, EstimatorValidationError, EstimatorError)):
-        return str(exc)
-    if isinstance(exc, ResearcherError):
-        return str(exc)
+    if isinstance(
+        exc,
+        (
+            ApprovalRequiredError,
+            EstimatorConfigError,
+            EstimatorValidationError,
+            EstimatorError,
+            ResearcherError,
+            WriterError,
+            ProposalPrerequisiteError,
+        ),
+    ):
+        return redact_string(str(exc))[:500]
     return f"Workflow failed ({type(exc).__name__})."
 
 
@@ -156,6 +174,20 @@ class Phase8ParallelOutcome:
     total_cost_usd: Decimal
     reused_research: bool = False
     reused_estimate: bool = False
+
+
+@dataclass(frozen=True, slots=True)
+class Phase9WriterOutcome:
+    """Result returned after Phase 9 Writer execution."""
+
+    run_id: UUID
+    thread_id: str
+    trace_id: str
+    writer_status: str
+    writer_error: str | None
+    draft: ProposalDraft | None
+    total_cost_usd: Decimal
+    reused_draft: bool = False
 
 
 def compute_research_idempotency_key(
@@ -269,6 +301,8 @@ def _build_workflow_for_run(
     actor: str | None = None,
     session_factory: Callable[[], AbstractContextManager[Session]] = session_scope,
     run_downstream_after_approval: bool = False,
+    run_writer_after_join: bool = False,
+    force_regenerate_writer: bool = False,
     branch_tracker: dict[str, bool] | None = None,
 ) -> Any:
     """Build the single unified LangGraph StateGraph bound to this run and checkpointer."""
@@ -562,7 +596,32 @@ def _build_workflow_for_run(
         estimator_node = _missing_downstream
         join_node = _missing_downstream
 
-    interrupt_before = None if run_downstream_after_approval else ["researcher", "estimator"]
+    if router is not None and run_writer_after_join:
+        writer_node = _build_writer_node(
+            run_id=run.id,
+            actor=actor,
+            session_factory=session_factory,
+            router=router,
+            budget_usd=budget_usd,
+            max_steps=max_steps,
+            langfuse_client=langfuse_client,
+            force_regenerate=force_regenerate_writer,
+            branch_tracker=tracker,
+        )
+    else:
+
+        def _waiting_writer(state: RFPWorkflowState) -> dict[str, Any]:
+            return {"writer_status": "waiting", "workflow_stage": "phase_8_completed"}
+
+        writer_node = _waiting_writer
+
+    if not run_downstream_after_approval:
+        interrupt_before: list[str] | None = ["researcher", "estimator"]
+    elif not run_writer_after_join:
+        interrupt_before = ["writer"]
+    else:
+        interrupt_before = None
+
     return build_rfp_workflow_graph(
         analyze_and_persist_node=analyze_and_persist_node,
         verify_resume_node=verify_resume_node,
@@ -571,6 +630,7 @@ def _build_workflow_for_run(
         researcher_node=researcher_node,
         estimator_node=estimator_node,
         join_node=join_node,
+        writer_node=writer_node,
         checkpointer=checkpointer,
         interrupt_before=interrupt_before,
     )
@@ -1435,6 +1495,328 @@ def run_phase8_parallel(
     )
 
 
+def _build_writer_node(
+    *,
+    run_id: UUID,
+    actor: str | None,
+    session_factory: Callable[[], AbstractContextManager[Session]],
+    router: ProviderRouter,
+    budget_usd: Decimal,
+    max_steps: int,
+    langfuse_client: Any,
+    force_regenerate: bool,
+    branch_tracker: dict[str, bool],
+) -> Callable[[RFPWorkflowState], dict[str, Any]]:
+    """Build the session-safe LangGraph node for Phase 9 Writer execution."""
+
+    def writer_node(state: RFPWorkflowState) -> dict[str, Any]:
+        req_ver = int(
+            state.get("approved_requirements_version") or state.get("requirements_version") or 1
+        )
+        writer_key = f"writer:v{req_ver}:unresolved"
+        try:
+            with session_factory() as prep_s:
+                w_input = build_writer_input(
+                    prep_s,
+                    run_id=run_id,
+                    actor=actor,
+                    expected_requirements_version=req_ver,
+                )
+                base_key = compute_writer_idempotency_key(
+                    run_id=run_id,
+                    requirements_version=w_input.requirements_version,
+                    rate_card_version=w_input.estimate_result.rate_card_version,
+                    estimation_template_version=w_input.estimate_result.estimation_template_version,
+                )
+                _, writer_key = resolve_writer_step_key(
+                    prep_s,
+                    run_id=run_id,
+                    idempotency_key=base_key,
+                    force_regenerate=force_regenerate,
+                )
+                if not force_regenerate:
+                    existing_draft = load_proposal_draft(prep_s, run_id)
+                    completed_step = get_completed_step(prep_s, run_id, writer_key)
+                    if (
+                        completed_step is not None
+                        and existing_draft is not None
+                        and existing_draft.generation_status == "completed"
+                        and existing_draft.idempotency_key == base_key
+                    ):
+                        branch_tracker["reused_draft"] = True
+                        run = prep_s.get(Run, run_id)
+                        if run is not None:
+                            run.writer_status = "completed"
+                            run.writer_error = None
+                            run.current_step = "phase_9_completed"
+                            prep_s.flush()
+                        return {
+                            "writer_status": "completed",
+                            "writer_error": None,
+                            "draft_version": existing_draft.version,
+                            "draft_section_count": len(existing_draft.sections),
+                            "workflow_stage": "phase_9_completed",
+                            "workflow_status": "phase_9_completed",
+                        }
+
+                run = prep_s.get(Run, run_id)
+                if run is None:
+                    raise SupervisorError(f"Run {run_id} was not found.")
+                run.writer_status = "running"
+                run.writer_error = None
+                run.current_step = "writer"
+                check_run_budget(prep_s, run_id, budget_usd=budget_usd, lock_row=True)
+                try:
+                    reserve_run_step(
+                        prep_s,
+                        run_id=run_id,
+                        agent_name="writer",
+                        step_name="writer_generate_proposal",
+                        idempotency_key=writer_key,
+                        max_steps=max_steps,
+                    )
+                except ValueError as exc:
+                    raise MaxStepsExceededError(str(exc)) from exc
+                prep_s.flush()
+
+            with observe_run_stage(
+                langfuse_client,
+                run_id=run_id,
+                name="writer_node",
+                as_type="agent",
+                trace_name=f"rfp_run:{run_id}",
+                user_id=actor,
+                metadata={
+                    "agent": "writer",
+                    "workflow_stage": "proposal_writing",
+                    "requirements_version": req_ver,
+                    "tender_language": w_input.tender_language,
+                },
+            ) as writer_obs:
+                with session_factory() as exec_s:
+                    draft, reused = generate_proposal_draft(
+                        exec_s,
+                        run_id=run_id,
+                        router=router,
+                        actor=actor,
+                        expected_requirements_version=req_ver,
+                        force_regenerate=force_regenerate,
+                        lock_budget_check=False,
+                        prevalidated_input=w_input,
+                    )
+                    if reused:
+                        branch_tracker["reused_draft"] = True
+                    if get_completed_step(exec_s, run_id, writer_key) is None:
+                        record_step_cost(
+                            exec_s,
+                            run_id=run_id,
+                            agent_name="writer",
+                            step_name="writer_generate_proposal",
+                            idempotency_key=writer_key,
+                            status="completed",
+                            cost_usd=Decimal("0"),
+                            output_data={
+                                "draft_version": draft.version,
+                                "section_count": len(draft.sections),
+                            },
+                        )
+                    run = exec_s.get(Run, run_id)
+                    if run is not None:
+                        run.writer_status = "completed"
+                        run.writer_error = None
+                        run.current_step = "phase_9_completed"
+                        run.status = "running"
+                    exec_s.flush()
+
+                if writer_obs is not None:
+                    writer_obs.update(
+                        metadata={
+                            "writer_status": "completed",
+                            "draft_version": draft.version,
+                            "tender_language": draft.language,
+                            "section_count": len(draft.sections),
+                            "missing_information_count": len(draft.missing_information),
+                            "unsupported_claims_count": len(draft.unsupported_claims),
+                            "validation_status": draft.generation_status,
+                            "generation_duration_ms": draft.generation_duration_ms,
+                            "reused_draft": reused,
+                        }
+                    )
+                return {
+                    "writer_status": "completed",
+                    "writer_error": None,
+                    "draft_version": draft.version,
+                    "draft_section_count": len(draft.sections),
+                    "workflow_stage": "phase_9_completed",
+                    "workflow_status": "phase_9_completed",
+                }
+        except Exception as exc:
+            _LOGGER.warning("Writer node failed for run %s (%s).", run_id, type(exc).__name__)
+            safe_err = _sanitize_run_error(exc)
+            w_status = (
+                "retry_required" if isinstance(exc, ProviderError) and exc.retryable else "failed"
+            )
+            try:
+                with session_factory() as err_s:
+                    if get_completed_step(err_s, run_id, writer_key) is None:
+                        record_step_cost(
+                            err_s,
+                            run_id=run_id,
+                            agent_name="writer",
+                            step_name="writer_generate_proposal",
+                            idempotency_key=writer_key,
+                            status="failed",
+                            cost_usd=Decimal("0"),
+                            error_message=safe_err,
+                        )
+                    run = err_s.get(Run, run_id)
+                    if run is not None:
+                        run.writer_status = w_status
+                        run.writer_error = safe_err
+                        run.current_step = (
+                            "writer_retry_required"
+                            if w_status == "retry_required"
+                            else "writer_failed"
+                        )
+                        run.error_message = safe_err
+                        err_s.flush()
+            except Exception:
+                _LOGGER.exception("Failed persisting Writer error state for run %s", run_id)
+            record_checkpoint_event(
+                langfuse_client,
+                run_id=run_id,
+                event_name="writer_node_failed",
+                user_id=actor,
+                level="ERROR",
+                status_message=type(exc).__name__,
+                metadata={"agent": "writer", "writer_status": w_status},
+            )
+            return {
+                "writer_status": w_status,
+                "writer_error": safe_err,
+                "workflow_stage": "writer_failed",
+                "workflow_status": "writer_failed",
+            }
+
+    return writer_node
+
+
+def run_phase9_writer(
+    *,
+    run_id: UUID,
+    router: ProviderRouter,
+    retrieval_service: RetrievalService | None = None,
+    actor: str | None = None,
+    session_factory: Callable[[], AbstractContextManager[Session]] = session_scope,
+    budget_usd: Decimal = DEFAULT_RUN_BUDGET_USD,
+    max_steps: int = MAX_RUN_STEPS,
+    settings: Settings | None = None,
+    checkpointer: BaseCheckpointSaver[Any] | None = None,
+    langfuse_client: Any = None,
+    force_regenerate: bool = False,
+) -> Phase9WriterOutcome:
+    """Execute or recover Phase 9 Writer on the unified LangGraph thread after parallel join."""
+    lf_client = langfuse_client if langfuse_client is not None else get_langfuse_client(settings)
+
+    with session_factory() as s:
+        w_input = build_writer_input(s, run_id=run_id, actor=actor)
+        run = s.get(Run, run_id)
+        if run is None:
+            raise SupervisorError(f"Run {run_id} was not found.")
+        thread_id, trace_id = _ensure_run_correlation_ids(run)
+        req_ver = w_input.requirements_version
+        lang = w_input.tender_language
+        run_ref = Run(
+            id=run.id,
+            tender_document_id=run.tender_document_id,
+            created_by=run.created_by,
+            status=run.status,
+            language=lang,
+            tender_filename=run.tender_filename,
+            tender_storage_key=run.tender_storage_key,
+            requirements_version=req_ver,
+            langgraph_thread_id=thread_id,
+            langfuse_trace_id=trace_id,
+        )
+
+    tracker = {"reused_draft": False}
+
+    with _checkpointer_context(checkpointer, settings) as active_cp:
+        graph = _build_workflow_for_run(
+            None,
+            run=run_ref,
+            tender=None,
+            storage=None,
+            router=router,
+            retrieval_service=retrieval_service,
+            checkpointer=active_cp,
+            budget_usd=budget_usd,
+            max_steps=max_steps,
+            langfuse_client=lf_client,
+            actor=actor,
+            session_factory=session_factory,
+            run_downstream_after_approval=True,
+            run_writer_after_join=True,
+            force_regenerate_writer=force_regenerate,
+            branch_tracker=tracker,
+        )
+        config = {"configurable": {"thread_id": thread_id}}
+        snapshot = graph.get_state(config)
+        next_nodes = tuple(snapshot.next) if snapshot and snapshot.next else ()
+
+        with observe_run_stage(
+            lf_client,
+            run_id=run_id,
+            name="phase_9_writer_workflow",
+            as_type="chain",
+            trace_name=f"rfp_run:{run_id}",
+            user_id=actor,
+            metadata={
+                "workflow_stage": "phase_9_writer",
+                "thread_id": thread_id,
+                "requirements_version": req_ver,
+                "tender_language": lang,
+            },
+        ):
+            if "writer" in next_nodes:
+                graph.invoke(None, config)
+            else:
+                writer_state: RFPWorkflowState = {
+                    "run_id": str(run_id),
+                    "thread_id": thread_id,
+                    "language": lang,
+                    "requirements_version": req_ver,
+                    "approved_requirements_version": req_ver,
+                    "checkpoint_1_decision": "approved",
+                    "checkpoint_1_actor": actor or "",
+                    "checkpoint_1_requirements_version": req_ver,
+                    "research_status": "completed",
+                    "estimation_status": "completed",
+                    "parallel_execution_status": "completed",
+                    "workflow_stage": "writer",
+                }
+                graph.update_state(config, writer_state, as_node="join_research_and_estimation")
+                graph.invoke(None, config)
+
+    flush_langfuse(lf_client)
+
+    with session_factory() as s:
+        run = s.get(Run, run_id)
+        assert run is not None
+        draft = load_proposal_draft(s, run_id)
+        total_cost = get_run_total_cost(s, run_id)
+    return Phase9WriterOutcome(
+        run_id=run_id,
+        thread_id=thread_id,
+        trace_id=trace_id,
+        writer_status=run.writer_status,
+        writer_error=run.writer_error,
+        draft=draft,
+        total_cost_usd=total_cost,
+        reused_draft=tracker["reused_draft"],
+    )
+
+
 NodeStatus = Literal[
     "waiting",
     "running",
@@ -1677,6 +2059,23 @@ def get_workflow_snapshot(
         join_summary = None
         join_error = None
 
+    # 6. Writer node
+    w_start, w_end, w_dur, w_retry, w_cost = _summarize_steps(steps, ("writer",))
+    w_raw = getattr(run, "writer_status", "pending") or "pending"
+    has_draft = getattr(run, "proposal_draft", None) is not None
+    if w_raw == "completed" and has_draft:
+        w_status: NodeStatus = "completed"
+        draft_data = run.proposal_draft or {}
+        w_ver = draft_data.get("version", 1)
+        w_sec_count = len(draft_data.get("sections", []))
+        w_summary: str | None = f"Generated {w_sec_count} sections (draft v{w_ver})."
+    elif w_raw in {"running", "failed", "retry_required"}:
+        w_status = w_raw  # type: ignore[assignment]
+        w_summary = None
+    else:
+        w_status = "waiting"
+        w_summary = None
+
     nodes = {
         "requirements_analyst": NodeExecutionSnapshot(
             node_id="requirements_analyst",
@@ -1746,10 +2145,16 @@ def get_workflow_snapshot(
         ),
         "writer": NodeExecutionSnapshot(
             node_id="writer",
-            label="Writer (Phase 9)",
+            label="Writer",
             agent_name="writer",
-            status="not_implemented",
-            output_summary="Future phase — not yet implemented.",
+            status=w_status,
+            started_at=w_start,
+            completed_at=w_end,
+            duration_ms=w_dur,
+            retry_count=w_retry,
+            output_summary=w_summary,
+            error_summary=getattr(run, "writer_error", None),
+            cost_usd=w_cost,
         ),
         "compliance_reviewer": NodeExecutionSnapshot(
             node_id="compliance_reviewer",

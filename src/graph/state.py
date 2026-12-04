@@ -44,3 +44,9 @@ class RFPWorkflowState(TypedDict, total=False):
     retry_count: int
     workflow_stage: str
     workflow_status: str
+
+    # Writer (Phase 9)
+    writer_status: str
+    writer_error: str | None
+    draft_version: int
+    draft_section_count: int
