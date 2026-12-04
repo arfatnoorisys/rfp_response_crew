@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import logging
 from collections.abc import Callable
-from contextlib import AbstractContextManager, nullcontext
+from contextlib import AbstractContextManager, contextmanager, nullcontext
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from decimal import Decimal
@@ -26,16 +26,13 @@ from src.database.models.library_document import LibraryDocument
 from src.database.models.run import Run
 from src.database.models.run_step import RunStep
 from src.database.session import session_scope
-from src.graph.phase6_graph import RFPWorkflowState, build_phase6_graph, compute_thread_id
-from src.graph.phase8_graph import (
-    Phase8WorkflowState,
-    build_phase8_parallel_graph,
-    compute_phase8_parallel_thread_id,
-)
+from src.graph.state import RFPWorkflowState
+from src.graph.workflow import build_rfp_workflow_graph, compute_thread_id
 from src.observability.langfuse_client import (
     flush_langfuse,
     get_langfuse_client,
     get_run_trace_id,
+    get_run_trace_url,
     observe_run_stage,
     record_checkpoint_event,
 )
@@ -237,10 +234,12 @@ def _initial_graph_state(
 ) -> RFPWorkflowState:
     return {
         "run_id": str(run.id),
+        "thread_id": compute_thread_id(run.id),
         "tender_document_id": str(tender.id),
         "storage_key": tender.storage_key,
         "filename": tender.original_filename,
         "language": language_hint,
+        "workflow_stage": "requirements_analyst",
     }
 
 
@@ -254,26 +253,42 @@ def _ensure_run_correlation_ids(run: Run) -> tuple[str, str]:
 
 
 def _build_workflow_for_run(
-    session: Session,
+    session: Session | None,
     *,
     run: Run,
     tender: LibraryDocument | None,
     storage: S3Storage | None,
     router: ProviderRouter | None,
+    retrieval_service: RetrievalService | None = None,
     checkpointer: BaseCheckpointSaver[Any],
     idempotency_key: str | None = None,
     budget_usd: Decimal = DEFAULT_RUN_BUDGET_USD,
     max_steps: int = MAX_RUN_STEPS,
     analysis_version: str = ANALYST_PROMPT_VERSION,
     langfuse_client: Any = None,
+    actor: str | None = None,
+    session_factory: Callable[[], AbstractContextManager[Session]] = session_scope,
+    run_downstream_after_approval: bool = False,
+    branch_tracker: dict[str, bool] | None = None,
 ) -> Any:
-    """Build the Phase 6 LangGraph StateGraph bound to this run and checkpointer."""
+    """Build the single unified LangGraph StateGraph bound to this run and checkpointer."""
     language_hint: Literal["en", "fr"] = "fr" if run.language == "fr" else "en"
+    tracker = branch_tracker if branch_tracker is not None else {}
 
-    def _reserve_or_raise(agent_name: str, step_name: str, key: str) -> None:
+    @contextmanager
+    def _use_session():
+        if session is not None:
+            yield session
+        else:
+            with session_factory() as s:
+                yield s
+
+    def _reserve_or_raise(
+        active_session: Session, agent_name: str, step_name: str, key: str
+    ) -> None:
         try:
             reserve_run_step(
-                session,
+                active_session,
                 run_id=run.id,
                 agent_name=agent_name,
                 step_name=step_name,
@@ -286,178 +301,231 @@ def _build_workflow_for_run(
     def analyze_and_persist_node(state: RFPWorkflowState) -> dict[str, Any]:
         assert tender is not None and storage is not None and router is not None
         assert idempotency_key is not None
-
-        completed_step = get_completed_step(session, run.id, idempotency_key)
-        persisted = load_analysis_result(session, run.id)
-        if completed_step is not None and persisted is not None:
-            return {
-                "requirements_version": run.requirements_version or 1,
-                "requirement_count": len(persisted.requirements),
-                "workflow_status": "awaiting_approval",
-            }
-
-        with observe_run_stage(
-            langfuse_client,
-            run_id=run.id,
-            name="requirements_analyst_stage",
-            as_type="agent",
-            trace_name=f"rfp_run:{run.id}",
-            user_id=run.created_by,
-            metadata={
-                "agent": "requirements_analyst",
-                "workflow_stage": "analysis",
-                "language": language_hint,
-                "prompt_version": analysis_version,
-            },
-        ) as stage_obs:
-            _reserve_or_raise("supervisor", "extract_pdf", f"{idempotency_key}:extract_pdf")
-            extraction: TenderPDFExtraction = load_and_extract_tender_pdf(
-                storage,
-                document_id=state["tender_document_id"],
-                storage_key=state["storage_key"],
-                filename=state["filename"],
-            )
-            record_step_cost(
-                session,
-                run_id=run.id,
-                agent_name="supervisor",
-                step_name="extract_pdf",
-                idempotency_key=f"{idempotency_key}:extract_pdf",
-                status="completed",
-                cost_usd=Decimal("0"),
-                output_data=extraction.to_metadata_dict(),
-            )
-
-            def _before_batch(batch_idx: int, batch_key: str | None) -> None:
-                if batch_key:
-                    _reserve_or_raise(
-                        "requirements_analyst",
-                        f"analyze_requirements_batch_{batch_idx}",
-                        batch_key,
-                    )
-
-            result = analyze_tender_pages(
-                tender_document_id=tender.id,
-                run_id=run.id,
-                pages=extraction.pages,
-                router=router,
-                language_hint=language_hint,
-                extraction_metadata=extraction.to_metadata_dict(),
-                extraction_warnings=extraction.warnings,
-                session=session,
-                idempotency_prefix=idempotency_key,
-                before_batch=_before_batch,
-                prompt_version=analysis_version,
-            )
+        with _use_session() as active_session:
+            completed_step = get_completed_step(active_session, run.id, idempotency_key)
+            persisted = load_analysis_result(active_session, run.id)
+            if completed_step is not None and persisted is not None:
+                return {
+                    "requirements_version": run.requirements_version or 1,
+                    "requirement_count": len(persisted.requirements),
+                    "workflow_stage": "checkpoint_1",
+                    "workflow_status": "awaiting_approval",
+                }
 
             with observe_run_stage(
                 langfuse_client,
                 run_id=run.id,
-                name="persist_compliance_matrix",
-                as_type="span",
+                name="requirements_analyst_stage",
+                as_type="agent",
+                trace_name=f"rfp_run:{run.id}",
+                user_id=run.created_by,
                 metadata={
-                    "workflow_stage": "persistence",
-                    "requirement_count": len(result.requirements),
-                    "pages_processed": len(result.pages_processed),
+                    "agent": "requirements_analyst",
+                    "workflow_stage": "analysis",
+                    "language": language_hint,
+                    "prompt_version": analysis_version,
                 },
-            ):
-                save_analysis_result(session, run_id=run.id, result=result)
-                _reserve_or_raise("requirements_analyst", "save_compliance_matrix", idempotency_key)
+            ) as stage_obs:
+                _reserve_or_raise(
+                    active_session, "supervisor", "extract_pdf", f"{idempotency_key}:extract_pdf"
+                )
+                extraction: TenderPDFExtraction = load_and_extract_tender_pdf(
+                    storage,
+                    document_id=state["tender_document_id"],
+                    storage_key=state["storage_key"],
+                    filename=state["filename"],
+                )
                 record_step_cost(
-                    session,
+                    active_session,
                     run_id=run.id,
-                    agent_name="requirements_analyst",
-                    step_name="save_compliance_matrix",
-                    idempotency_key=idempotency_key,
+                    agent_name="supervisor",
+                    step_name="extract_pdf",
+                    idempotency_key=f"{idempotency_key}:extract_pdf",
                     status="completed",
                     cost_usd=Decimal("0"),
-                    output_data={
-                        "requirement_count": len(result.requirements),
-                        "contradiction_count": len(result.contradictions),
-                        "suspicious_instruction_count": len(result.suspicious_instructions),
-                        "pages_processed": result.pages_processed,
-                    },
+                    output_data=extraction.to_metadata_dict(),
                 )
 
-            if stage_obs is not None:
-                stage_obs.update(
+                def _before_batch(batch_idx: int, batch_key: str | None) -> None:
+                    if batch_key:
+                        _reserve_or_raise(
+                            active_session,
+                            "requirements_analyst",
+                            f"analyze_requirements_batch_{batch_idx}",
+                            batch_key,
+                        )
+
+                result = analyze_tender_pages(
+                    tender_document_id=tender.id,
+                    run_id=run.id,
+                    pages=extraction.pages,
+                    router=router,
+                    language_hint=language_hint,
+                    extraction_metadata=extraction.to_metadata_dict(),
+                    extraction_warnings=extraction.warnings,
+                    session=active_session,
+                    idempotency_prefix=idempotency_key,
+                    before_batch=_before_batch,
+                    prompt_version=analysis_version,
+                )
+
+                with observe_run_stage(
+                    langfuse_client,
+                    run_id=run.id,
+                    name="persist_compliance_matrix",
+                    as_type="span",
                     metadata={
-                        "status": "completed",
+                        "workflow_stage": "persistence",
                         "requirement_count": len(result.requirements),
                         "pages_processed": len(result.pages_processed),
-                    }
-                )
+                    },
+                ):
+                    save_analysis_result(active_session, run_id=run.id, result=result)
+                    _reserve_or_raise(
+                        active_session,
+                        "requirements_analyst",
+                        "save_compliance_matrix",
+                        idempotency_key,
+                    )
+                    record_step_cost(
+                        active_session,
+                        run_id=run.id,
+                        agent_name="requirements_analyst",
+                        step_name="save_compliance_matrix",
+                        idempotency_key=idempotency_key,
+                        status="completed",
+                        cost_usd=Decimal("0"),
+                        output_data={
+                            "requirement_count": len(result.requirements),
+                            "contradiction_count": len(result.contradictions),
+                            "suspicious_instruction_count": len(result.suspicious_instructions),
+                            "pages_processed": result.pages_processed,
+                        },
+                    )
 
-        return {
-            "requirements_version": run.requirements_version or 1,
-            "requirement_count": len(result.requirements),
-            "workflow_status": "awaiting_approval",
-        }
+                if stage_obs is not None:
+                    stage_obs.update(
+                        metadata={
+                            "status": "completed",
+                            "requirement_count": len(result.requirements),
+                            "pages_processed": len(result.pages_processed),
+                        }
+                    )
+
+            return {
+                "requirements_version": run.requirements_version or 1,
+                "requirement_count": len(result.requirements),
+                "workflow_stage": "checkpoint_1",
+                "workflow_status": "awaiting_approval",
+            }
 
     def verify_resume_node(state: RFPWorkflowState, resume_payload: Any) -> dict[str, Any]:
         if not isinstance(resume_payload, dict):
             raise SupervisorError("Invalid Checkpoint 1 resume payload: expected mapping.")
         decision = resume_payload.get("decision")
-        actor = str(resume_payload.get("actor") or "").strip()
+        resume_actor = str(resume_payload.get("actor") or actor or "").strip()
         if decision not in {"approved", "rejected"}:
             raise SupervisorError(f"Unsupported Checkpoint 1 decision: '{decision}'.")
 
-        if decision == "approved":
-            approval = verify_checkpoint_1_approval(
-                session,
-                run_id=run.id,
-                actor=actor or None,
-            )
+        with _use_session() as active_session:
+            if decision == "approved":
+                approval = verify_checkpoint_1_approval(
+                    active_session,
+                    run_id=run.id,
+                    actor=resume_actor or None,
+                )
+                req_ver = approval.requirements_version or (run.requirements_version or 1)
+                return {
+                    "checkpoint_1_decision": "approved",
+                    "checkpoint_1_actor": approval.approved_by or resume_actor,
+                    "checkpoint_1_requirements_version": req_ver,
+                    "approved_requirements_version": req_ver,
+                    "workflow_stage": "checkpoint_1_approved",
+                    "workflow_status": "checkpoint_1_approved",
+                }
+
+            approval = get_checkpoint_1_approval(active_session, run.id)
+            if run.status != "rejected" and (approval is None or approval.status != "rejected"):
+                raise ApprovalRequiredError(
+                    f"Run {run.id} has no persisted rejection record for Checkpoint 1."
+                )
             return {
-                "checkpoint_1_decision": "approved",
-                "checkpoint_1_actor": approval.approved_by or actor,
-                "checkpoint_1_requirements_version": approval.requirements_version
-                or (run.requirements_version or 1),
-                "workflow_status": "checkpoint_1_approved",
+                "checkpoint_1_decision": "rejected",
+                "checkpoint_1_actor": (approval.approved_by if approval else resume_actor) or "",
+                "checkpoint_1_requirements_version": run.requirements_version or 1,
+                "workflow_stage": "checkpoint_1_rejected",
+                "workflow_status": "rejected",
             }
 
-        approval = get_checkpoint_1_approval(session, run.id)
-        if run.status != "rejected" and (approval is None or approval.status != "rejected"):
-            raise ApprovalRequiredError(
-                f"Run {run.id} has no persisted rejection record for Checkpoint 1."
-            )
-        return {
-            "checkpoint_1_decision": "rejected",
-            "checkpoint_1_actor": (approval.approved_by if approval else actor) or "",
-            "checkpoint_1_requirements_version": run.requirements_version or 1,
-            "workflow_status": "rejected",
-        }
-
     def on_approved_node(state: RFPWorkflowState) -> dict[str, Any]:
-        run.status = "completed"
-        run.current_step = "checkpoint_1_approved"
-        run.error_message = None
-        run.completed_at = datetime.now(UTC)
-        session.flush()
+        with _use_session() as active_session:
+            active_run = active_session.get(Run, run.id) or run
+            approval = verify_checkpoint_1_approval(
+                active_session,
+                run_id=run.id,
+                actor=(state.get("checkpoint_1_actor") or actor) or None,
+            )
+            req_ver = approval.requirements_version or (active_run.requirements_version or 1)
+            if run_downstream_after_approval:
+                active_run.status = "running"
+                active_run.current_step = "parallel_research_and_estimation"
+                active_run.parallel_execution_status = "running"
+                active_run.error_message = None
+                active_run.completed_at = None
+                if active_run.started_at is None:
+                    active_run.started_at = datetime.now(UTC)
+            else:
+                active_run.status = "completed"
+                active_run.current_step = "checkpoint_1_approved"
+                active_run.error_message = None
+                active_run.completed_at = datetime.now(UTC)
+            active_session.flush()
+            # Keep caller's run reference synchronized when using an independent session
+            if active_run is not run:
+                run.status = active_run.status
+                run.current_step = active_run.current_step
+                run.parallel_execution_status = active_run.parallel_execution_status
+                run.error_message = active_run.error_message
+                run.completed_at = active_run.completed_at
+
         record_checkpoint_event(
             langfuse_client,
             run_id=run.id,
             event_name="workflow_checkpoint_1_completed",
-            user_id=state.get("checkpoint_1_actor") or None,
+            user_id=state.get("checkpoint_1_actor") or actor,
             metadata={
                 "workflow_stage": "checkpoint_1_approved",
                 "decision": "approved",
-                "requirements_version": state.get("checkpoint_1_requirements_version"),
+                "requirements_version": req_ver,
             },
         )
-        return {"workflow_status": "checkpoint_1_approved"}
+        return {
+            "approved_requirements_version": req_ver,
+            "parallel_execution_status": "running" if run_downstream_after_approval else "pending",
+            "workflow_stage": "parallel_execution"
+            if run_downstream_after_approval
+            else "checkpoint_1_approved",
+            "workflow_status": "checkpoint_1_approved",
+        }
 
     def on_rejected_node(state: RFPWorkflowState) -> dict[str, Any]:
-        run.status = "rejected"
-        run.current_step = "checkpoint_1_rejected"
-        if run.completed_at is None:
-            run.completed_at = datetime.now(UTC)
-        session.flush()
+        with _use_session() as active_session:
+            active_run = active_session.get(Run, run.id) or run
+            active_run.status = "rejected"
+            active_run.current_step = "checkpoint_1_rejected"
+            if active_run.completed_at is None:
+                active_run.completed_at = datetime.now(UTC)
+            active_session.flush()
+            if active_run is not run:
+                run.status = active_run.status
+                run.current_step = active_run.current_step
+                run.completed_at = active_run.completed_at
+
         record_checkpoint_event(
             langfuse_client,
             run_id=run.id,
             event_name="workflow_stopped_rejected",
-            user_id=state.get("checkpoint_1_actor") or None,
+            user_id=state.get("checkpoint_1_actor") or actor,
             level="WARNING",
             status_message="Workflow stopped after Checkpoint 1 rejection.",
             metadata={
@@ -466,14 +534,45 @@ def _build_workflow_for_run(
                 "requirements_version": state.get("checkpoint_1_requirements_version"),
             },
         )
-        return {"workflow_status": "rejected"}
+        return {
+            "workflow_stage": "checkpoint_1_rejected",
+            "workflow_status": "rejected",
+        }
 
-    return build_phase6_graph(
+    if router is not None and retrieval_service is not None:
+        researcher_node, estimator_node, join_node = _build_parallel_nodes(
+            run_id=run.id,
+            actor=actor,
+            session_factory=session_factory,
+            router=router,
+            retrieval_service=retrieval_service,
+            budget_usd=budget_usd,
+            max_steps=max_steps,
+            langfuse_client=langfuse_client,
+            branch_tracker=tracker,
+        )
+    else:
+
+        def _missing_downstream(state: RFPWorkflowState) -> dict[str, Any]:
+            raise SupervisorError(
+                "Downstream parallel nodes require ProviderRouter and RetrievalService."
+            )
+
+        researcher_node = _missing_downstream
+        estimator_node = _missing_downstream
+        join_node = _missing_downstream
+
+    interrupt_before = None if run_downstream_after_approval else ["researcher", "estimator"]
+    return build_rfp_workflow_graph(
         analyze_and_persist_node=analyze_and_persist_node,
         verify_resume_node=verify_resume_node,
         on_approved_node=on_approved_node,
         on_rejected_node=on_rejected_node,
+        researcher_node=researcher_node,
+        estimator_node=estimator_node,
+        join_node=join_node,
         checkpointer=checkpointer,
+        interrupt_before=interrupt_before,
     )
 
 
@@ -666,6 +765,11 @@ def resume_checkpoint_1(
     settings: Settings | None = None,
     checkpointer: BaseCheckpointSaver[Any] | None = None,
     langfuse_client: Any = None,
+    router: ProviderRouter | None = None,
+    retrieval_service: RetrievalService | None = None,
+    session_factory: Callable[[], AbstractContextManager[Session]] = session_scope,
+    budget_usd: Decimal = DEFAULT_RUN_BUDGET_USD,
+    max_steps: int = MAX_RUN_STEPS,
 ) -> Checkpoint1ResumeOutcome:
     """Resume the paused LangGraph workflow at Checkpoint 1 using the run's stable thread_id."""
     session.execute(select(Run.id).where(Run.id == run_id).with_for_update())
@@ -682,9 +786,15 @@ def resume_checkpoint_1(
     trace_id = run.langfuse_trace_id or get_run_trace_id(run.id)
     lf_client = langfuse_client if langfuse_client is not None else get_langfuse_client(settings)
 
+    run_downstream = decision == "approved" and router is not None and retrieval_service is not None
+
     if decision == "approved":
         approval = verify_checkpoint_1_approval(session, run_id=run.id, actor=cleaned_actor)
-        if run.status == "completed" and run.current_step == "checkpoint_1_approved":
+        if (
+            not run_downstream
+            and run.status == "completed"
+            and run.current_step == "checkpoint_1_approved"
+        ):
             return Checkpoint1ResumeOutcome(
                 run_id=run.id,
                 thread_id=thread_id,
@@ -703,19 +813,27 @@ def resume_checkpoint_1(
             raise ApprovalRequiredError(
                 f"Run {run.id} must be rejected via reject_checkpoint_1 before resuming."
             )
-        if run.status == "rejected" and run.current_step == "checkpoint_1_rejected":
-            # Resume if the graph is still paused at an interrupt so graph state settles.
-            pass
+
+    if run_downstream:
+        # Release the Run row lock before parallel branches open their own sessions.
+        session.flush()
+        session.commit()
 
     with _checkpointer_context(checkpointer, settings) as active_cp:
         graph = _build_workflow_for_run(
-            session,
+            None if run_downstream else session,
             run=run,
             tender=None,
             storage=None,
-            router=None,
+            router=router,
+            retrieval_service=retrieval_service,
             checkpointer=active_cp,
+            budget_usd=budget_usd,
+            max_steps=max_steps,
             langfuse_client=lf_client,
+            actor=cleaned_actor,
+            session_factory=session_factory,
+            run_downstream_after_approval=run_downstream,
         )
         config = {"configurable": {"thread_id": thread_id}}
         snapshot = graph.get_state(config)
@@ -736,31 +854,48 @@ def resume_checkpoint_1(
                     requirements_version=run.requirements_version or 1,
                     already_settled=True,
                 )
-            raise SupervisorError(f"LangGraph thread '{thread_id}' is not paused at Checkpoint 1.")
-
-        with observe_run_stage(
-            lf_client,
-            run_id=run.id,
-            name="workflow_resume_checkpoint_1",
-            as_type="span",
-            user_id=cleaned_actor,
-            metadata={
-                "workflow_stage": "resume_checkpoint_1",
-                "decision": decision,
-                "thread_id": thread_id,
-                "requirements_version": run.requirements_version or 1,
-            },
-        ):
-            graph.invoke(
-                Command(
-                    resume={
-                        "decision": decision,
-                        "actor": cleaned_actor,
+            if run_downstream and snapshot and snapshot.next:
+                with observe_run_stage(
+                    lf_client,
+                    run_id=run.id,
+                    name="workflow_resume_parallel",
+                    as_type="span",
+                    user_id=cleaned_actor,
+                    metadata={
+                        "workflow_stage": "parallel_execution",
+                        "thread_id": thread_id,
                         "requirements_version": run.requirements_version or 1,
-                    }
-                ),
-                config,
-            )
+                    },
+                ):
+                    graph.invoke(None, config)
+            else:
+                raise SupervisorError(
+                    f"LangGraph thread '{thread_id}' is not paused at Checkpoint 1."
+                )
+        else:
+            with observe_run_stage(
+                lf_client,
+                run_id=run.id,
+                name="workflow_resume_checkpoint_1",
+                as_type="span",
+                user_id=cleaned_actor,
+                metadata={
+                    "workflow_stage": "resume_checkpoint_1",
+                    "decision": decision,
+                    "thread_id": thread_id,
+                    "requirements_version": run.requirements_version or 1,
+                },
+            ):
+                graph.invoke(
+                    Command(
+                        resume={
+                            "decision": decision,
+                            "actor": cleaned_actor,
+                            "requirements_version": run.requirements_version or 1,
+                        }
+                    ),
+                    config,
+                )
 
     flush_langfuse(lf_client)
     return Checkpoint1ResumeOutcome(
@@ -789,7 +924,7 @@ def get_parallel_branch_duration_ms(session: Session, run_id: UUID) -> int:
     )
 
 
-def _build_phase8_nodes(
+def _build_parallel_nodes(
     *,
     run_id: UUID,
     actor: str | None,
@@ -801,43 +936,11 @@ def _build_phase8_nodes(
     langfuse_client: Any,
     branch_tracker: dict[str, bool],
 ) -> tuple[
-    Callable[[Phase8WorkflowState], dict[str, Any]],
-    Callable[[Phase8WorkflowState], dict[str, Any]],
-    Callable[[Phase8WorkflowState], dict[str, Any]],
-    Callable[[Phase8WorkflowState], dict[str, Any]],
+    Callable[[RFPWorkflowState], dict[str, Any]],
+    Callable[[RFPWorkflowState], dict[str, Any]],
+    Callable[[RFPWorkflowState], dict[str, Any]],
 ]:
-    """Build independent, session-safe LangGraph nodes for Phase 8 parallel execution."""
-
-    def approval_gate_node(state: Phase8WorkflowState) -> dict[str, Any]:
-        with session_factory() as s:
-            approval = verify_checkpoint_1_approval(s, run_id=run_id, actor=actor)
-            run = s.get(Run, run_id)
-            if run is None:
-                raise SupervisorError(f"Run {run_id} was not found.")
-            req_ver = approval.requirements_version or (run.requirements_version or 1)
-            run.status = "running"
-            run.current_step = "parallel_research_and_estimation"
-            run.parallel_execution_status = "running"
-            run.error_message = None
-            if run.started_at is None:
-                run.started_at = datetime.now(UTC)
-            s.flush()
-
-        record_checkpoint_event(
-            langfuse_client,
-            run_id=run_id,
-            event_name="phase_8_parallel_started",
-            user_id=actor,
-            metadata={
-                "workflow_stage": "parallel_execution",
-                "requirements_version": req_ver,
-                "parallel_execution_status": "running",
-            },
-        )
-        return {
-            "approved_requirements_version": req_ver,
-            "parallel_execution_status": "running",
-        }
+    """Build independent, session-safe LangGraph nodes for parallel Researcher + Estimator."""
 
     def _persist_branch_error(
         *,
@@ -932,7 +1035,7 @@ def _build_phase8_nodes(
             prep_s.flush()
         return None
 
-    def researcher_node(state: Phase8WorkflowState) -> dict[str, Any]:
+    def researcher_node(state: RFPWorkflowState) -> dict[str, Any]:
         req_ver = int(
             state.get("approved_requirements_version") or state.get("requirements_version") or 1
         )
@@ -1032,7 +1135,7 @@ def _build_phase8_nodes(
                 "research_evidence_count": 0,
             }
 
-    def estimator_node(state: Phase8WorkflowState) -> dict[str, Any]:
+    def estimator_node(state: RFPWorkflowState) -> dict[str, Any]:
         req_ver = int(
             state.get("approved_requirements_version") or state.get("requirements_version") or 1
         )
@@ -1130,7 +1233,7 @@ def _build_phase8_nodes(
                 "estimation_total_cost_usd": None,
             }
 
-    def join_node(state: Phase8WorkflowState) -> dict[str, Any]:
+    def join_node(state: RFPWorkflowState) -> dict[str, Any]:
         with session_factory() as s:
             run = s.get(Run, run_id)
             if run is None:
@@ -1179,12 +1282,15 @@ def _build_phase8_nodes(
 
         return {
             "parallel_execution_status": parallel_status,
+            "workflow_stage": "phase_8_completed"
+            if parallel_status == "completed"
+            else "parallel_retry_required",
             "workflow_status": "phase_8_completed"
             if parallel_status == "completed"
             else "parallel_retry_required",
         }
 
-    return approval_gate_node, researcher_node, estimator_node, join_node
+    return researcher_node, estimator_node, join_node
 
 
 def run_phase8_parallel(
@@ -1200,48 +1306,66 @@ def run_phase8_parallel(
     checkpointer: BaseCheckpointSaver[Any] | None = None,
     langfuse_client: Any = None,
 ) -> Phase8ParallelOutcome:
-    """Execute or safely recover Phase 8 concurrent Researcher + Estimator via LangGraph."""
+    """Execute or recover concurrent Researcher + Estimator on the unified LangGraph thread."""
     lf_client = langfuse_client if langfuse_client is not None else get_langfuse_client(settings)
 
     with session_factory() as s:
-        verify_checkpoint_1_approval(s, run_id=run_id, actor=actor)
+        approval = verify_checkpoint_1_approval(s, run_id=run_id, actor=actor)
         run = s.get(Run, run_id)
         if run is None:
             raise SupervisorError(f"Run {run_id} was not found.")
-        _, trace_id = _ensure_run_correlation_ids(run)
-        thread_id = compute_phase8_parallel_thread_id(run.id)
-        req_ver = run.requirements_version or 1
+        thread_id, trace_id = _ensure_run_correlation_ids(run)
+        req_ver = approval.requirements_version or (run.requirements_version or 1)
         lang: Literal["en", "fr"] = "fr" if run.language == "fr" else "en"
+        run.status = "running"
+        run.current_step = "parallel_research_and_estimation"
+        run.parallel_execution_status = "running"
+        run.error_message = None
+        if run.started_at is None:
+            run.started_at = datetime.now(UTC)
         s.flush()
+        # Snapshot detached attributes for graph construction
+        run_ref = Run(
+            id=run.id,
+            tender_document_id=run.tender_document_id,
+            created_by=run.created_by,
+            status=run.status,
+            language=lang,
+            tender_filename=run.tender_filename,
+            tender_storage_key=run.tender_storage_key,
+            requirements_version=req_ver,
+            langgraph_thread_id=thread_id,
+            langfuse_trace_id=trace_id,
+        )
 
     tracker = {"reused_research": False, "reused_estimate": False}
-    approval_gate_node, researcher_node, estimator_node, join_node = _build_phase8_nodes(
-        run_id=run_id,
-        actor=actor,
-        session_factory=session_factory,
-        router=router,
-        retrieval_service=retrieval_service,
-        budget_usd=budget_usd,
-        max_steps=max_steps,
-        langfuse_client=lf_client,
-        branch_tracker=tracker,
-    )
 
     with _checkpointer_context(checkpointer, settings) as active_cp:
-        graph = build_phase8_parallel_graph(
-            approval_gate_node=approval_gate_node,
-            researcher_node=researcher_node,
-            estimator_node=estimator_node,
-            join_node=join_node,
+        graph = _build_workflow_for_run(
+            None,
+            run=run_ref,
+            tender=None,
+            storage=None,
+            router=router,
+            retrieval_service=retrieval_service,
             checkpointer=active_cp,
+            budget_usd=budget_usd,
+            max_steps=max_steps,
+            langfuse_client=lf_client,
+            actor=actor,
+            session_factory=session_factory,
+            run_downstream_after_approval=True,
+            branch_tracker=tracker,
         )
         config = {"configurable": {"thread_id": thread_id}}
-        initial_state: Phase8WorkflowState = {
-            "run_id": str(run_id),
-            "thread_id": thread_id,
-            "language": lang,
-            "requirements_version": req_ver,
-        }
+        snapshot = graph.get_state(config)
+        has_interrupt = bool(
+            snapshot
+            and snapshot.tasks
+            and any(getattr(t, "interrupts", None) for t in snapshot.tasks)
+        )
+        next_nodes = tuple(snapshot.next) if snapshot and snapshot.next else ()
+
         with observe_run_stage(
             lf_client,
             run_id=run_id,
@@ -1251,10 +1375,40 @@ def run_phase8_parallel(
             user_id=actor,
             metadata={
                 "workflow_stage": "phase_8_parallel",
+                "thread_id": thread_id,
                 "requirements_version": req_ver,
             },
         ):
-            graph.invoke(initial_state, config)
+            if has_interrupt:
+                graph.invoke(
+                    Command(
+                        resume={
+                            "decision": "approved",
+                            "actor": actor or "",
+                            "requirements_version": req_ver,
+                        }
+                    ),
+                    config,
+                )
+            elif any(
+                n in ("researcher", "estimator", "join_research_and_estimation") for n in next_nodes
+            ):
+                graph.invoke(None, config)
+            else:
+                initial_state: RFPWorkflowState = {
+                    "run_id": str(run_id),
+                    "thread_id": thread_id,
+                    "language": lang,
+                    "requirements_version": req_ver,
+                    "approved_requirements_version": req_ver,
+                    "checkpoint_1_decision": "approved",
+                    "checkpoint_1_actor": actor or "",
+                    "checkpoint_1_requirements_version": req_ver,
+                    "parallel_execution_status": "running",
+                    "workflow_stage": "parallel_execution",
+                }
+                graph.update_state(config, initial_state, as_node="checkpoint_1_approved")
+                graph.invoke(None, config)
 
     flush_langfuse(lf_client)
 
@@ -1264,18 +1418,388 @@ def run_phase8_parallel(
         research_res = load_research_result(s, run_id)
         estimate_res = load_estimate_result(s, run_id)
         total_cost = get_run_total_cost(s, run_id)
-        return Phase8ParallelOutcome(
-            run_id=run_id,
-            thread_id=thread_id,
-            trace_id=trace_id,
-            research_status=run.research_status,
-            estimation_status=run.estimation_status,
-            parallel_execution_status=run.parallel_execution_status,
-            research_result=research_res,
-            estimate_result=estimate_res,
-            research_error=run.research_error,
-            estimation_error=run.estimation_error,
-            total_cost_usd=total_cost,
-            reused_research=tracker["reused_research"],
-            reused_estimate=tracker["reused_estimate"],
+    return Phase8ParallelOutcome(
+        run_id=run_id,
+        thread_id=thread_id,
+        trace_id=trace_id,
+        research_status=run.research_status,
+        estimation_status=run.estimation_status,
+        parallel_execution_status=run.parallel_execution_status,
+        research_result=research_res,
+        estimate_result=estimate_res,
+        research_error=run.research_error,
+        estimation_error=run.estimation_error,
+        total_cost_usd=total_cost,
+        reused_research=tracker["reused_research"],
+        reused_estimate=tracker["reused_estimate"],
+    )
+
+
+NodeStatus = Literal[
+    "waiting",
+    "running",
+    "paused",
+    "completed",
+    "failed",
+    "retry_required",
+    "not_implemented",
+]
+
+
+@dataclass(frozen=True, slots=True)
+class NodeExecutionSnapshot:
+    """Live execution snapshot for a single node in the unified LangGraph workflow."""
+
+    node_id: str
+    label: str
+    agent_name: str
+    status: NodeStatus
+    started_at: datetime | None = None
+    completed_at: datetime | None = None
+    duration_ms: int | None = None
+    retry_count: int = 0
+    output_summary: str | None = None
+    error_summary: str | None = None
+    cost_usd: Decimal = Decimal("0")
+
+
+@dataclass(frozen=True, slots=True)
+class WorkflowSnapshot:
+    """Authoritative backend workflow state combining LangGraph checkpoint and DB records."""
+
+    run_id: UUID
+    thread_id: str
+    trace_id: str
+    trace_url: str | None
+    run_status: str
+    current_step: str | None
+    workflow_stage: str
+    requirements_version: int
+    total_cost_usd: Decimal
+    budget_usd: Decimal
+    total_steps: int
+    max_steps: int
+    total_duration_ms: int | None
+    graph_next: tuple[str, ...]
+    is_paused_at_checkpoint_1: bool
+    last_updated_at: datetime
+    nodes: dict[str, NodeExecutionSnapshot]
+    tender_name: str = ""
+    language: str = "en"
+    started_at: datetime | None = None
+    remaining_budget_usd: Decimal = DEFAULT_RUN_BUDGET_USD
+
+
+def _summarize_steps(
+    steps: list[RunStep],
+    agent_names: tuple[str, ...],
+) -> tuple[datetime | None, datetime | None, int | None, int, Decimal]:
+    matched = [s for s in steps if s.agent_name in agent_names]
+    if not matched:
+        return None, None, None, 0, Decimal("0")
+    starts = [s.started_at for s in matched if s.started_at is not None]
+    ends = [s.completed_at for s in matched if s.completed_at is not None]
+    started_at = min(starts) if starts else None
+    completed_at = max(ends) if ends else None
+    duration_ms = (
+        int((completed_at - started_at).total_seconds() * 1000)
+        if started_at is not None and completed_at is not None
+        else None
+    )
+    retries = sum(max(0, (s.attempt_number or 1) - 1) for s in matched)
+    cost = sum((Decimal(s.cost_usd or 0) for s in matched), Decimal("0"))
+    return started_at, completed_at, duration_ms, retries, cost
+
+
+def _read_langgraph_state(
+    *,
+    run: Run,
+    thread_id: str,
+    settings: Settings | None,
+    checkpointer: BaseCheckpointSaver[Any] | None,
+) -> tuple[tuple[str, ...], bool]:
+    """Read actual LangGraph StateSnapshot (next nodes and interrupt flag) safely."""
+    try:
+        with _checkpointer_context(checkpointer, settings) as active_cp:
+            graph = _build_workflow_for_run(
+                None,
+                run=run,
+                tender=None,
+                storage=None,
+                router=None,
+                checkpointer=active_cp,
+            )
+            snapshot = graph.get_state({"configurable": {"thread_id": thread_id}})
+            if snapshot is None:
+                return (), False
+            next_nodes = tuple(snapshot.next) if snapshot.next else ()
+            has_interrupt = bool(
+                snapshot.tasks and any(getattr(t, "interrupts", None) for t in snapshot.tasks)
+            )
+            return next_nodes, has_interrupt
+    except Exception as exc:
+        _LOGGER.debug("Could not read LangGraph checkpoint state (%s).", type(exc).__name__)
+        return (), False
+
+
+def get_workflow_snapshot(
+    session: Session,
+    *,
+    run_id: UUID,
+    actor: str | None = None,
+    settings: Settings | None = None,
+    checkpointer: BaseCheckpointSaver[Any] | None = None,
+    budget_usd: Decimal = DEFAULT_RUN_BUDGET_USD,
+    max_steps: int = MAX_RUN_STEPS,
+) -> WorkflowSnapshot:
+    """Return authoritative workflow state from LangGraph checkpointer and PostgreSQL records."""
+    run = session.get(Run, run_id)
+    if run is None:
+        raise SupervisorError(f"Run {run_id} was not found.")
+    if actor or run.created_by:
+        authorize_run_actor(run, actor=actor, require_actor=False)
+
+    thread_id = run.langgraph_thread_id or compute_thread_id(run.id)
+    trace_id = run.langfuse_trace_id or get_run_trace_id(run.id)
+    trace_url = get_run_trace_url(run.id, settings)
+
+    approval = get_checkpoint_1_approval(session, run.id)
+    steps = list(
+        session.scalars(
+            select(RunStep).where(RunStep.run_id == run.id).order_by(RunStep.created_at)
+        ).all()
+    )
+    total_cost = get_run_total_cost(session, run.id)
+
+    graph_next, has_interrupt = _read_langgraph_state(
+        run=run,
+        thread_id=thread_id,
+        settings=settings,
+        checkpointer=checkpointer,
+    )
+    is_paused_cp1 = has_interrupt or (
+        "human_checkpoint_1" in graph_next or run.status == "awaiting_approval"
+    )
+
+    # 1. Requirements Analyst node
+    a_start, a_end, a_dur, a_retry, a_cost = _summarize_steps(
+        steps, ("supervisor", "requirements_analyst")
+    )
+    has_analysis = run.analysis_result is not None
+    if has_analysis:
+        analyst_status: NodeStatus = "completed"
+        req_count = len((run.analysis_result or {}).get("requirements", []))
+        analyst_summary = f"Extracted {req_count} requirements (v{run.requirements_version or 1})."
+    elif run.status == "failed" and run.current_step in {None, "requirements_analyst"}:
+        analyst_status = "failed"
+        analyst_summary = None
+    elif run.status == "running" and run.current_step == "requirements_analyst":
+        analyst_status = "running"
+        analyst_summary = "Extracting pages and classifying requirements."
+    else:
+        analyst_status = "waiting"
+        analyst_summary = None
+
+    # 2. Checkpoint 1 node
+    approval_status = approval.status if approval is not None else None
+    if run.status == "rejected" or approval_status == "rejected":
+        cp1_status: NodeStatus = "failed"
+        cp1_summary = "Rejected at Checkpoint 1."
+        cp1_error = (approval.rejection_reason if approval else None) or "Matrix rejected."
+    elif approval_status == "approved" and not is_paused_cp1:
+        cp1_status = "completed"
+        cp1_summary = (
+            f"Approved v{approval.requirements_version or run.requirements_version}."
+            if approval
+            else "Approved."
         )
+        cp1_error = None
+    elif is_paused_cp1:
+        cp1_status = "paused"
+        cp1_summary = f"Paused for human review (matrix v{run.requirements_version or 1})."
+        cp1_error = None
+    else:
+        cp1_status = "waiting"
+        cp1_summary = None
+        cp1_error = None
+
+    # 3. Researcher node (only completed when persisted result exists)
+    r_start, r_end, r_dur, r_retry, r_cost = _summarize_steps(steps, ("researcher",))
+    r_raw = run.research_status or "pending"
+    has_research = run.research_result is not None
+    if r_raw == "completed" and has_research:
+        r_status: NodeStatus = "completed"
+        ev_count = len((run.research_result or {}).get("evidence_items", []))
+        r_summary = f"Retrieved {ev_count} verified evidence item(s)."
+    elif r_raw in {"running", "failed", "retry_required"}:
+        r_status = r_raw  # type: ignore[assignment]
+        r_summary = None
+    else:
+        r_status = "waiting"
+        r_summary = None
+
+    # 4. Estimator node (only completed when persisted result exists)
+    e_start, e_end, e_dur, e_retry, e_cost = _summarize_steps(steps, ("estimator",))
+    e_raw = run.estimation_status or "pending"
+    has_estimate = run.estimate_result is not None if hasattr(run, "estimate_result") else False
+    has_estimate_json = run.estimation_result is not None
+    if e_raw == "completed" and (has_estimate_json or has_estimate):
+        e_status: NodeStatus = "completed"
+        mod_count = len((run.estimation_result or {}).get("modules", []))
+        e_summary = f"Calculated {mod_count} module(s) deterministically."
+    elif e_raw in {"running", "failed", "retry_required"}:
+        e_status = e_raw  # type: ignore[assignment]
+        e_summary = None
+    else:
+        e_status = "waiting"
+        e_summary = None
+
+    # 5. Parallel Join node
+    p_raw = run.parallel_execution_status or "pending"
+    if r_status == "completed" and e_status == "completed" and p_raw == "completed":
+        join_status: NodeStatus = "completed"
+        join_summary = "Both parallel branches completed and joined."
+        join_error = None
+    elif "failed" in (r_status, e_status):
+        join_status = "failed"
+        join_summary = None
+        join_error = run.error_message or "Parallel branch failed."
+    elif "retry_required" in (r_status, e_status):
+        join_status = "retry_required"
+        join_summary = None
+        join_error = run.error_message or "Awaiting retry on incomplete branch."
+    elif "running" in (r_status, e_status) or p_raw == "running":
+        join_status = "running"
+        join_summary = "Waiting for Researcher and Estimator branches."
+        join_error = None
+    else:
+        join_status = "waiting"
+        join_summary = None
+        join_error = None
+
+    nodes = {
+        "requirements_analyst": NodeExecutionSnapshot(
+            node_id="requirements_analyst",
+            label="Requirements Analyst",
+            agent_name="requirements_analyst",
+            status=analyst_status,
+            started_at=a_start,
+            completed_at=a_end,
+            duration_ms=a_dur,
+            retry_count=a_retry,
+            output_summary=analyst_summary,
+            error_summary=run.error_message if analyst_status == "failed" else None,
+            cost_usd=a_cost,
+        ),
+        "human_checkpoint_1": NodeExecutionSnapshot(
+            node_id="human_checkpoint_1",
+            label="Checkpoint 1 (Human Gate)",
+            agent_name="supervisor",
+            status=cp1_status,
+            started_at=a_end,
+            completed_at=approval.approved_at if approval and cp1_status == "completed" else None,
+            retry_count=0,
+            output_summary=cp1_summary,
+            error_summary=cp1_error,
+            cost_usd=Decimal("0"),
+        ),
+        "researcher": NodeExecutionSnapshot(
+            node_id="researcher",
+            label="Researcher (Parallel)",
+            agent_name="researcher",
+            status=r_status,
+            started_at=r_start,
+            completed_at=r_end,
+            duration_ms=r_dur,
+            retry_count=r_retry,
+            output_summary=r_summary,
+            error_summary=run.research_error,
+            cost_usd=r_cost,
+        ),
+        "estimator": NodeExecutionSnapshot(
+            node_id="estimator",
+            label="Estimator (Parallel)",
+            agent_name="estimator",
+            status=e_status,
+            started_at=e_start,
+            completed_at=e_end,
+            duration_ms=e_dur,
+            retry_count=e_retry,
+            output_summary=e_summary,
+            error_summary=run.estimation_error,
+            cost_usd=e_cost,
+        ),
+        "join_research_and_estimation": NodeExecutionSnapshot(
+            node_id="join_research_and_estimation",
+            label="Parallel Join",
+            agent_name="supervisor",
+            status=join_status,
+            started_at=min((t for t in (r_start, e_start) if t is not None), default=None),
+            completed_at=(
+                max((t for t in (r_end, e_end) if t is not None), default=None)
+                if join_status == "completed"
+                else None
+            ),
+            output_summary=join_summary,
+            error_summary=join_error,
+            cost_usd=Decimal("0"),
+        ),
+        "writer": NodeExecutionSnapshot(
+            node_id="writer",
+            label="Writer (Phase 9)",
+            agent_name="writer",
+            status="not_implemented",
+            output_summary="Future phase — not yet implemented.",
+        ),
+        "compliance_reviewer": NodeExecutionSnapshot(
+            node_id="compliance_reviewer",
+            label="Compliance Reviewer (Phase 10)",
+            agent_name="compliance_reviewer",
+            status="not_implemented",
+            output_summary="Future phase — not yet implemented.",
+        ),
+        "checkpoint_2": NodeExecutionSnapshot(
+            node_id="checkpoint_2",
+            label="Checkpoint 2 & Export (Phase 11)",
+            agent_name="supervisor",
+            status="not_implemented",
+            output_summary="Future phase — not yet implemented.",
+        ),
+    }
+
+    total_duration_ms: int | None = None
+    if run.started_at is not None:
+        end_ref = run.completed_at or datetime.now(UTC)
+        total_duration_ms = max(0, int((end_ref - run.started_at).total_seconds() * 1000))
+
+    tender_name = run.name or run.tender_filename
+    if run.tender_document_id is not None:
+        tender_doc = session.get(LibraryDocument, run.tender_document_id)
+        if tender_doc is not None and tender_doc.title:
+            tender_name = tender_doc.title
+    remaining_budget = max(Decimal("0"), budget_usd - total_cost)
+
+    workflow_stage = run.current_step or run.status
+    return WorkflowSnapshot(
+        run_id=run.id,
+        thread_id=thread_id,
+        trace_id=trace_id,
+        trace_url=trace_url,
+        run_status=run.status,
+        current_step=run.current_step,
+        workflow_stage=workflow_stage,
+        requirements_version=run.requirements_version or 1,
+        total_cost_usd=total_cost,
+        budget_usd=budget_usd,
+        total_steps=len(steps),
+        max_steps=max_steps,
+        total_duration_ms=total_duration_ms,
+        graph_next=graph_next,
+        is_paused_at_checkpoint_1=is_paused_cp1,
+        last_updated_at=run.updated_at or datetime.now(UTC),
+        nodes=nodes,
+        tender_name=tender_name,
+        language=run.language or "en",
+        started_at=run.started_at,
+        remaining_budget_usd=remaining_budget,
+    )

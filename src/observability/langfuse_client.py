@@ -147,6 +147,16 @@ def get_run_trace_id(run_id: UUID | str) -> str:
     return Langfuse.create_trace_id(seed=str(run_id))
 
 
+def get_run_trace_url(run_id: UUID | str, settings: Settings | None = None) -> str | None:
+    """Return the Langfuse trace URL for a run when base_url is configured and valid."""
+    active = settings or get_settings()
+    base_url = active.effective_langfuse_base_url
+    if not is_valid_http_url(base_url):
+        return None
+    assert base_url is not None
+    return f"{base_url.rstrip('/')}/trace/{get_run_trace_id(run_id)}"
+
+
 def reset_langfuse_client_cache() -> None:
     """Clear the cached Langfuse client instances (primarily for tests)."""
     _CLIENT_CACHE.clear()
