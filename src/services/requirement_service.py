@@ -86,6 +86,40 @@ def get_latest_run_for_tender(
     return session.scalars(stmt).first()
 
 
+def list_runs_for_user(
+    session: Session,
+    *,
+    created_by: str | None = None,
+    tender_document_id: UUID | None = None,
+    limit: int = 50,
+) -> list[Run]:
+    """Return tender runs ordered newest-first, scoped to created_by when provided."""
+    stmt = select(Run)
+    if created_by:
+        stmt = stmt.where(Run.created_by == created_by)
+    if tender_document_id is not None:
+        stmt = stmt.where(Run.tender_document_id == tender_document_id)
+    stmt = stmt.order_by(Run.created_at.desc()).limit(limit)
+    return list(session.scalars(stmt).all())
+
+
+def get_run_for_user(
+    session: Session,
+    run_id: UUID,
+    *,
+    created_by: str | None = None,
+) -> Run | None:
+    """Return a single Run if it exists and belongs to created_by (when scoped)."""
+    run = session.get(Run, run_id)
+    if run is None:
+        return None
+    if created_by and run.created_by and run.created_by != created_by:
+        return None
+    if created_by and not run.created_by:
+        return None
+    return run
+
+
 def get_run_requirements(session: Session, run_id: UUID) -> list[RequirementORM]:
     """Return all requirements persisted for a specific run, ordered by page and ID."""
     stmt = (

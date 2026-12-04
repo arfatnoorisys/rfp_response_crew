@@ -4,10 +4,10 @@ Multi-agent AI system for **Noorisys** that transforms government, banking, and 
 
 ## Current Implementation Status
 
-**Phase 5 — Requirements Analyst & Minimal Deterministic Supervisor (Implemented on `feature/phase-5-requirements-analyst`)**
+**Phase 8 + Unified LangGraph Workflow & Live Run Visualization (Implemented on `feature/langgraph-workflow-integration-visualization`)**
 
-- Implemented: `src/` modular-monolith layout, Python 3.12 + `uv` environment, typed Pydantic Settings (`python-dotenv`), Neon PostgreSQL + `pgvector` + SQLAlchemy 2.x models, Alembic migrations, `langgraph-checkpoint-postgres` persistence, `boto3` S3-compatible storage client, `src/providers/` (Google Gemini + Cloudflare Workers AI + `gemini-embedding-001` multilingual embeddings), Phase 4 document validation/extraction/chunking/retrieval/business config, Phase 5 tender PDF service (`src/services/pdf_service.py`), requirement & analysis schemas (`src/schemas/requirement.py`, `src/schemas/analysis_result.py`), bilingual Requirements Analyst (`src/agents/analyst.py`), minimal deterministic Supervisor (`src/agents/supervisor.py`), idempotent requirement persistence (`src/services/requirement_service.py`), isolated benchmark evaluation (`src/services/benchmark_service.py`), and Streamlit workspace (`src/ui/pages/`).
-- Not yet implemented: Researcher, Estimator, Writer, Compliance Reviewer agents, Human Checkpoints 1 & 2, Langfuse tracing, and `.docx` export (Phases 6–13).
+- Implemented: `src/` modular-monolith layout, Python 3.12 + `uv` environment, typed Pydantic Settings (`python-dotenv`), Neon PostgreSQL + `pgvector` + SQLAlchemy 2.x models, Alembic migrations, `langgraph-checkpoint-postgres` (`PostgresSaver`) persistence, `boto3` S3-compatible storage client, `src/providers/` (Google Gemini + Cloudflare Workers AI + `gemini-embedding-001` multilingual embeddings), Phase 4 Knowledge Library, unified LangGraph `StateGraph` (`src/graph/workflow.py`, `src/graph/state.py`) with deterministic Supervisor (`src/agents/supervisor.py`), Requirements Analyst (`src/agents/analyst.py`), real Human Checkpoint 1 `interrupt` / `Command(resume=...)` (`src/services/approval_service.py`), parallel Researcher (`src/agents/researcher.py`) & deterministic Estimator (`src/agents/estimator.py`) branches with join & crash recovery, Langfuse tracing (`src/observability/langfuse_client.py`), and shared Tender Analysis live workflow visualization (`src/ui/workflow_view.py`).
+- Not yet implemented: Writer, Compliance Reviewer, Human Checkpoint 2, and `.docx` export (Phases 9–13).
 
 ## Technology Stack
 
@@ -110,13 +110,13 @@ rfp_response_crew/
 ├── src/
 │   ├── config.py            # Typed Pydantic Settings
 │   ├── main.py              # Application bootstrap & status
-│   ├── ui/                  # Streamlit UI layer
-│   ├── agents/              # Six-agent modules (future)
-│   ├── graph/               # LangGraph orchestration (future)
-│   ├── providers/           # AI providers & cost tracking (future)
-│   ├── database/            # Neon PostgreSQL + pgvector (future)
-│   ├── services/            # Deterministic business logic (future)
-│   ├── storage/             # S3-compatible storage (future)
+│   ├── ui/                  # Streamlit UI layer & live workflow visualization
+│   ├── agents/              # Supervisor, Requirements Analyst, Researcher, Estimator
+│   ├── graph/               # Unified LangGraph StateGraph (state.py, workflow.py)
+│   ├── providers/           # AI providers & cost tracking (USD 3.00 / 40-step cap)
+│   ├── database/            # Neon PostgreSQL + pgvector + PostgresSaver
+│   ├── services/            # Deterministic business logic & approvals
+│   ├── storage/             # S3-compatible storage
 │   ├── schemas/             # Pydantic domain schemas (future)
 │   └── observability/       # Langfuse tracing (future)
 ├── tests/

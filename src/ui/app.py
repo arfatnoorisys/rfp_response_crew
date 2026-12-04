@@ -48,19 +48,35 @@ def render_app() -> None:
             ],
             "Tender Analysis": [
                 st.Page(
-                    _PAGES_DIR / "tender_analysis.py",
-                    title="Tender requirements analysis",
-                    icon=":material/fact_check:",
+                    _PAGES_DIR / "new_run.py",
+                    title="New run",
+                    icon=":material/add_circle:",
+                    url_path="new_run",
                 ),
                 st.Page(
+                    _PAGES_DIR / "tender_analysis.py",
+                    title="Tender Analysis Workspace",
+                    icon=":material/workspaces:",
+                    url_path="tender_analysis",
+                ),
+                st.Page(
+                    _PAGES_DIR / "run_history.py",
+                    title="Run history",
+                    icon=":material/history:",
+                    url_path="run_history",
+                ),
+                # Backward-compatible hidden routes redirecting into the unified workspace
+                st.Page(
                     _PAGES_DIR / "checkpoint_1.py",
-                    title="Checkpoint 1: Compliance matrix review",
-                    icon=":material/verified_user:",
+                    title="Checkpoint 1 redirect",
+                    url_path="checkpoint_1",
+                    visibility="hidden",
                 ),
                 st.Page(
                     _PAGES_DIR / "research_and_estimation.py",
-                    title="Research & estimation (parallel)",
-                    icon=":material/hub:",
+                    title="Research and estimation redirect",
+                    url_path="research_and_estimation",
+                    visibility="hidden",
                 ),
             ],
             "Business Configuration": [
