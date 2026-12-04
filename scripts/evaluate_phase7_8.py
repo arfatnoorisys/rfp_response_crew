@@ -71,7 +71,7 @@ def main() -> None:
     storage = S3Storage(settings)
     router = ProviderRouter.from_settings(settings)
     retrieval_svc = RetrievalService(settings=settings)
-    actor = "eval-reviewer@noorisys.local"
+    actor = "arfat.noorisy@gmail.com"
 
     with session_scope() as s:
         tenders = [t for t in list_tenders(s) if t.title in _TARGET_TENDERS]

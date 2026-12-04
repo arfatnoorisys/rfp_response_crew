@@ -61,10 +61,16 @@ def _format_dt(dt: datetime | None) -> str:
     return dt.strftime("%d/%m/%Y %H:%M:%S UTC")
 
 
-def build_graph_display_model(snapshot: WorkflowSnapshot) -> list[GraphNodeDisplay]:
+def build_graph_display_model(
+    snapshot: WorkflowSnapshot,
+    *,
+    include_internal: bool = True,
+) -> list[GraphNodeDisplay]:
     """Build ordered, testable node display models directly from WorkflowSnapshot."""
     items: list[GraphNodeDisplay] = []
     for node_id in _NODE_ORDER:
+        if not include_internal and node_id == "join_research_and_estimation":
+            continue
         node = snapshot.nodes.get(node_id)
         if node is None:
             continue
@@ -110,7 +116,9 @@ def render_workflow_workspace(
     key_prefix: str,
 ) -> None:
     """Render the shared Tender Analysis workflow header, live DAG, and node inspector."""
-    display_nodes = {n.node_id: n for n in build_graph_display_model(snapshot)}
+    display_nodes = {
+        n.node_id: n for n in build_graph_display_model(snapshot, include_internal=False)
+    }
 
     with st.container(border=True):
         h_col, r_col = st.columns([4, 1], vertical_alignment="center")
@@ -159,7 +167,7 @@ def render_workflow_workspace(
         st.caption(
             "Reflects actual LangGraph checkpoint state and persisted PostgreSQL execution records."
         )
-        c1, c2, c3, c4, c5 = st.columns(5)
+        c1, c2, c3, c4 = st.columns(4)
         with c1:
             if "requirements_analyst" in display_nodes:
                 _render_node_card(display_nodes["requirements_analyst"])
@@ -167,14 +175,12 @@ def render_workflow_workspace(
             if "human_checkpoint_1" in display_nodes:
                 _render_node_card(display_nodes["human_checkpoint_1"])
         with c3:
+            st.markdown("**Research & Estimation**")
             if "researcher" in display_nodes:
                 _render_node_card(display_nodes["researcher"])
             if "estimator" in display_nodes:
                 _render_node_card(display_nodes["estimator"])
         with c4:
-            if "join_research_and_estimation" in display_nodes:
-                _render_node_card(display_nodes["join_research_and_estimation"])
-        with c5:
             if "writer" in display_nodes:
                 _render_node_card(display_nodes["writer"])
             if "compliance_reviewer" in display_nodes:
@@ -184,7 +190,11 @@ def render_workflow_workspace(
 
     with st.container(border=True):
         st.subheader("Node inspector")
-        available_ids = [nid for nid in _NODE_ORDER if nid in snapshot.nodes]
+        available_ids = [
+            nid
+            for nid in _NODE_ORDER
+            if nid != "join_research_and_estimation" and nid in snapshot.nodes
+        ]
         selected_node_id: Any = st.segmented_control(
             "Select workflow node to inspect",
             options=available_ids,

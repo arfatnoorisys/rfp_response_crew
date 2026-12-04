@@ -75,6 +75,7 @@ def render_research_estimation_section(
                         actor=effective_actor,
                         session_factory=session_scope,
                         settings=settings,
+                        run_writer_after_join=True,
                     )
                     st.success("Research and estimation completed.")
                     st.rerun()
@@ -86,7 +87,7 @@ def render_research_estimation_section(
     with panel_r:
         with st.container(border=True):
             st.markdown("#### :material/search: Past-Project Evidence")
-            with st.grid(3, min_column_width=110):
+            with st.grid(3, min_column_width=145):
                 st.metric("Status", _BRANCH_LABELS.get(r_status, r_status), border=True)
                 st.metric(
                     "Evidence items",
@@ -176,7 +177,7 @@ def render_research_estimation_section(
     with panel_e:
         with st.container(border=True):
             st.markdown("#### :material/calculate: Effort & Commercial Estimate")
-            with st.grid(3, min_column_width=110):
+            with st.grid(3, min_column_width=145):
                 st.metric("Status", _BRANCH_LABELS.get(e_status, e_status), border=True)
                 st.metric(
                     "Total effort",
@@ -203,7 +204,7 @@ def render_research_estimation_section(
                     "templates. These figures are authoritative and cannot be altered by the "
                     "proposal writer. Estimates require commercial sign-off before client issue."
                 )
-                with st.grid(3, min_column_width=110):
+                with st.grid(3, min_column_width=145):
                     st.metric("Base cost (USD)", f"${estimate_res.base_cost_usd:,.2f}", border=True)
                     st.metric(
                         f"Contingency ({estimate_res.contingency_pct:.0f}%)",

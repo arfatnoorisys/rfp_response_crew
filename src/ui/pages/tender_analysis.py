@@ -95,6 +95,7 @@ def resolve_default_workspace_section(
         return "checkpoint_1"
     if snapshot.current_step in {
         "writer",
+        "proposal_draft",
         "phase_9_completed",
         "writer_failed",
         "writer_retry_required",
@@ -144,7 +145,7 @@ def render_page() -> None:
     elif settings.app_env == "development":
         effective_actor = st.text_input(
             "Reviewer identity (development mode)",
-            value="dev-reviewer@noorisys.local",
+            value="arfat.noorisy@gmail.com",
             key="ws_dev_actor",
         ).strip()
     else:
