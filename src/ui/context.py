@@ -14,10 +14,12 @@ from src.database.session import session_scope
 from src.observability.langfuse_client import redact_string
 from src.providers.embeddings import GeminiEmbeddingProvider
 from src.services.auth_service import (
+    BENCHMARK_ROLES,
     AuthContext,
     AuthorizationError,
     Role,
     require_role,
+    resolve_auth_context,
 )
 from src.services.document_pipeline import DocumentPipelineService
 from src.services.retrieval import RetrievalService
@@ -114,6 +116,34 @@ def require_role_auth(
         st.stop()
         raise  # unreachable in Streamlit; satisfies static analysis
     return ctx, claims
+
+
+def get_current_auth_context(settings: Settings | None = None) -> AuthContext:
+    """Resolve current user's AuthContext without halting the page."""
+    active = settings or get_cached_settings()
+    user_obj = getattr(st, "user", None)
+    actor: str | None = None
+    if getattr(user_obj, "is_logged_in", None) is True:
+        raw_id = (
+            getattr(user_obj, "email", None)
+            or getattr(user_obj, "sub", None)
+            or getattr(user_obj, "name", None)
+        )
+        if raw_id and str(raw_id).strip():
+            actor = str(raw_id).strip()
+    claims = get_oidc_claims()
+    return resolve_auth_context(actor, settings=active, oidc_claims=claims)
+
+
+def has_admin_or_evaluator_access(settings: Settings | None = None) -> bool:
+    """Return True when the current user may view Administration pages or diagnostics."""
+    active = settings or get_cached_settings()
+    ctx = get_current_auth_context(active)
+    if not ctx.is_authenticated and active.app_env == "development":
+        admins = (active.admin_users or "").strip()
+        evaluators = (active.evaluator_users or "").strip()
+        return not admins and not evaluators
+    return bool(ctx.roles & BENCHMARK_ROLES)
 
 
 @st.cache_resource(max_entries=1)

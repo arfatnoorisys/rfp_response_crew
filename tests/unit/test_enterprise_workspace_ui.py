@@ -1,0 +1,307 @@
+"""Functional and unit tests for the redesigned Enterprise Tender Analysis Workspace UI."""
+
+from __future__ import annotations
+
+from datetime import UTC, datetime
+from decimal import Decimal
+from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import patch
+from uuid import uuid4
+
+from streamlit.testing.v1 import AppTest
+
+from src.agents.supervisor import NodeExecutionSnapshot, WorkflowSnapshot
+from src.config import Settings
+from src.database.models.requirement import Requirement as RequirementORM
+from src.schemas.compliance import (
+    ClaimReview,
+    ComplianceReview,
+    FinancialReview,
+    RequirementReview,
+)
+from src.ui.components.action_panel import resolve_next_action
+from src.ui.components.workflow_progress import build_seven_stage_progress
+from src.ui.context import has_admin_or_evaluator_access
+from src.ui.sections.compliance_section import summarize_compliance
+from src.ui.sections.requirements_section import filter_requirements, summarize_requirements
+
+_PAGES_DIR = Path(__file__).resolve().parents[2] / "src" / "ui" / "pages"
+
+
+def _make_snapshot(
+    *,
+    run_status: str = "running",
+    current_step: str | None = "requirements_analyst",
+    is_cp1: bool = False,
+    is_cp2: bool = False,
+    node_overrides: dict[str, str] | None = None,
+) -> WorkflowSnapshot:
+    overrides = node_overrides or {}
+    node_ids = (
+        "requirements_analyst",
+        "human_checkpoint_1",
+        "researcher",
+        "estimator",
+        "join_research_and_estimation",
+        "writer",
+        "compliance_reviewer",
+        "checkpoint_2",
+    )
+    nodes = {
+        nid: NodeExecutionSnapshot(
+            node_id=nid,
+            label=nid.replace("_", " ").title(),
+            agent_name=nid,
+            status=overrides.get(nid, "waiting"),  # type: ignore[arg-type]
+        )
+        for nid in node_ids
+    }
+    return WorkflowSnapshot(
+        run_id=uuid4(),
+        thread_id="thread-test",
+        trace_id="trace-test",
+        trace_url=None,
+        run_status=run_status,
+        current_step=current_step,
+        workflow_stage=current_step or run_status,
+        requirements_version=1,
+        total_cost_usd=Decimal("0.42"),
+        budget_usd=Decimal("3.00"),
+        total_steps=3,
+        max_steps=40,
+        total_duration_ms=1200,
+        graph_next=(),
+        is_paused_at_checkpoint_1=is_cp1,
+        is_paused_at_checkpoint_2=is_cp2,
+        last_updated_at=datetime.now(UTC),
+        nodes=nodes,
+        tender_name="Government Services Portal",
+        language="en",
+        remaining_budget_usd=Decimal("2.58"),
+    )
+
+
+def test_seven_stage_progress_tracks_all_workflow_states() -> None:
+    """7-stage business stepper accurately reflects Checkpoint 1, Draft, CP2, and Export."""
+    cp1_snap = _make_snapshot(
+        run_status="awaiting_approval",
+        current_step="checkpoint_1_pending",
+        is_cp1=True,
+        node_overrides={"requirements_analyst": "completed", "human_checkpoint_1": "paused"},
+    )
+    prog1 = build_seven_stage_progress(cp1_snap)
+    assert prog1.completed_stages == 1
+    assert prog1.overall_status_label == "Awaiting Your Approval"
+    assert prog1.stages[0].state == "completed"
+    assert prog1.stages[1].state == "current"
+    assert prog1.stages[2].state == "waiting"
+
+    exported_snap = _make_snapshot(
+        run_status="completed",
+        current_step="proposal_exported",
+        node_overrides={
+            "requirements_analyst": "completed",
+            "human_checkpoint_1": "completed",
+            "researcher": "completed",
+            "estimator": "completed",
+            "join_research_and_estimation": "completed",
+            "writer": "completed",
+            "compliance_reviewer": "completed",
+            "checkpoint_2": "completed",
+        },
+    )
+    prog_done = build_seven_stage_progress(exported_snap)
+    assert prog_done.completed_stages == 7
+    assert prog_done.overall_status_label == "Proposal Ready"
+    assert all(s.state == "completed" for s in prog_done.stages)
+
+
+def test_next_action_panel_guides_single_clear_action() -> None:
+    """Each workflow state produces one clear, business-readable next action."""
+    cp1 = resolve_next_action(
+        _make_snapshot(
+            run_status="awaiting_approval", current_step="checkpoint_1_pending", is_cp1=True
+        )
+    )
+    assert cp1 is not None
+    assert cp1.button_label == "Review Requirements"
+    assert cp1.target_section == "checkpoint_1"
+
+    cp2 = resolve_next_action(
+        _make_snapshot(
+            run_status="awaiting_approval", current_step="checkpoint_2_pending", is_cp2=True
+        )
+    )
+    assert cp2 is not None
+    assert cp2.button_label == "Review & Approve Final Proposal"
+    assert cp2.target_section == "checkpoint_2_export"
+
+    exported = resolve_next_action(
+        _make_snapshot(run_status="completed", current_step="proposal_exported")
+    )
+    assert exported is not None
+    assert exported.button_label == "Go to DOCX Download"
+
+    rejected = resolve_next_action(
+        _make_snapshot(run_status="rejected", current_step="checkpoint_1_rejected")
+    )
+    assert rejected is not None
+    assert rejected.severity == "error"
+    assert rejected.button_label is None
+
+
+def test_requirements_filtering_and_summary() -> None:
+    """Requirements summary and filter toolbar support search, priority, category, and page."""
+    run_id = uuid4()
+    reqs = [
+        RequirementORM(
+            run_id=run_id,
+            requirement_id="REQ-001",
+            text="System must support SSO authentication.",
+            source_page=3,
+            priority="must",
+            category="Security",
+            status="pending",
+            clarification_required=False,
+        ),
+        RequirementORM(
+            run_id=run_id,
+            requirement_id="REQ-002",
+            text="Vendor should provide French user guide.",
+            source_page=7,
+            priority="should",
+            category="Documentation",
+            status="reviewed",
+            clarification_required=True,
+            notes="[SOURCE PAGE FLAG] Check annex",
+        ),
+    ]
+    summary = summarize_requirements(reqs)
+    assert summary.total == 2
+    assert summary.must == 1
+    assert summary.should == 1
+    assert summary.clarification == 1
+    assert summary.flagged == 1
+
+    assert len(filter_requirements(reqs, search_query="SSO")) == 1
+    assert len(filter_requirements(reqs, priority="must")) == 1
+    assert len(filter_requirements(reqs, category="Documentation")) == 1
+    assert len(filter_requirements(reqs, review_status="reviewed")) == 1
+    assert len(filter_requirements(reqs, source_page="3")) == 1
+
+
+def test_compliance_summary_counts_gaps_and_inconsistencies() -> None:
+    """Compliance summary surfaces Must counts, Not Met, Needs Clarification, and claim issues."""
+    review = ComplianceReview(
+        run_id=uuid4(),
+        proposal_version=1,
+        requirements_version=1,
+        review_version=1,
+        overall_status="failed",
+        correction_cycle=1,
+        requirement_reviews=[
+            RequirementReview(
+                requirement_id="REQ-001",
+                requirement_text="System must support SSO.",
+                priority="must",
+                approved_status="reviewed",
+                coverage_status="covered",
+                proposal_sections=["solution"],
+            ),
+            RequirementReview(
+                requirement_id="REQ-002",
+                requirement_text="Vendor must provide 99.9% SLA.",
+                priority="must",
+                approved_status="reviewed",
+                coverage_status="not_covered",
+                proposal_sections=[],
+                gaps=["Missing SLA details"],
+            ),
+            RequirementReview(
+                requirement_id="REQ-003",
+                requirement_text="Vendor should provide French guide.",
+                priority="should",
+                approved_status="pending",
+                coverage_status="needs_clarification",
+                proposal_sections=["plan"],
+            ),
+        ],
+        claim_reviews=[
+            ClaimReview(
+                claim_id="CLM-1",
+                claim_text="Delivered 10 portals",
+                proposal_section="executive_summary",
+                verification_status="unsupported",
+                explanation="No matching case study.",
+            )
+        ],
+        financial_reviews=[
+            FinancialReview(
+                field="Total Cost",
+                proposal_value="$10,000",
+                estimator_value="$12,000",
+                status="mismatch",
+                explanation="Mismatch with Estimator.",
+            )
+        ],
+    )
+    counts = summarize_compliance(review)
+    assert counts.total_must == 2
+    assert counts.met == 1
+    assert counts.not_met == 1
+    assert counts.needs_clarification == 1
+    assert counts.unsupported_claims == 1
+    assert counts.financial_inconsistencies == 1
+
+
+def test_admin_navigation_hides_admin_from_standard_users() -> None:
+    """Standard users do not see Administration; admin/evaluator users do."""
+    prod_settings = Settings(
+        _env_file=None,
+        app_env="production",
+        admin_users="admin@noorisys.com",
+        evaluator_users="eval@noorisys.com",
+    )
+    with patch(
+        "src.ui.context.st.user", SimpleNamespace(is_logged_in=True, email="pm@noorisys.com")
+    ):
+        assert has_admin_or_evaluator_access(prod_settings) is False
+
+    with patch(
+        "src.ui.context.st.user", SimpleNamespace(is_logged_in=True, email="eval@noorisys.com")
+    ):
+        assert has_admin_or_evaluator_access(prod_settings) is True
+
+
+def test_diagnostics_page_blocks_unauthorized_production_user() -> None:
+    """System Diagnostics enforces RBAC and blocks standard users in production."""
+    prod_settings = Settings(
+        _env_file=None,
+        app_env="production",
+        admin_users="admin@noorisys.com",
+    )
+    diag_path = _PAGES_DIR / "diagnostics.py"
+    with (
+        patch("src.ui.context.get_cached_settings", return_value=prod_settings),
+        patch(
+            "src.ui.context.st.user", SimpleNamespace(is_logged_in=True, email="pm@noorisys.com")
+        ),
+    ):
+        at = AppTest.from_file(diag_path, default_timeout=10).run()
+    assert not at.exception
+    assert any("not authorized" in e.value.lower() for e in at.error)
+
+
+def test_workspace_dashboard_renders_cleanly_without_db() -> None:
+    """Workspace Dashboard renders cleanly and degrades gracefully when DB is not configured."""
+    dev_settings = Settings(_env_file=None, app_env="development", database_url=None)
+    dash_path = _PAGES_DIR / "workspace_dashboard.py"
+    with (
+        patch("src.ui.context.get_cached_settings", return_value=dev_settings),
+        patch("src.ui.pages.workspace_dashboard.get_cached_settings", return_value=dev_settings),
+        patch("src.ui.pages.workspace_dashboard.is_database_configured", return_value=False),
+    ):
+        at = AppTest.from_file(dash_path, default_timeout=10).run()
+    assert not at.exception
+    assert any("Database is not configured" in w.value for w in at.warning)
