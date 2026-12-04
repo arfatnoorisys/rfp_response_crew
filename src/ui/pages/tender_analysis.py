@@ -16,6 +16,7 @@ from src.agents.supervisor import (
     resume_checkpoint_1,
     run_phase5_analysis,
     run_phase8_parallel,
+    run_phase9_writer,
 )
 from src.database.models.approval import Approval
 from src.database.models.library_document import LibraryDocument
@@ -27,6 +28,7 @@ from src.providers.router import ProviderRouter
 from src.schemas.analysis_result import TenderAnalysisResult
 from src.schemas.estimate import EstimateResult
 from src.schemas.evidence import ResearchResult
+from src.schemas.proposal import ProposalDraft
 from src.schemas.requirement import RequirementPriority
 from src.services.approval_service import (
     RequirementEdit,
@@ -37,6 +39,7 @@ from src.services.approval_service import (
 )
 from src.services.estimation_service import load_estimate_result
 from src.services.library_queries import list_tenders
+from src.services.proposal_service import load_proposal_draft
 from src.services.requirement_service import (
     get_run_for_user,
     get_run_requirements,
@@ -55,11 +58,17 @@ from src.ui.context import (
 )
 from src.ui.workflow_view import render_workflow_workspace
 
-_SECTION_KEYS: tuple[str, ...] = ("requirements", "checkpoint_1", "research_estimation")
+_SECTION_KEYS: tuple[str, ...] = (
+    "requirements",
+    "checkpoint_1",
+    "research_estimation",
+    "proposal_draft",
+)
 _SECTION_LABELS: dict[str, str] = {
     "requirements": "1. Requirements analysis",
     "checkpoint_1": "2. Checkpoint 1: Compliance matrix",
     "research_estimation": "3. Research & estimation",
+    "proposal_draft": "4. Proposal draft",
 }
 _PRIORITY_OPTIONS: list[str] = [
     RequirementPriority.MUST.value,
@@ -86,6 +95,13 @@ def resolve_default_workspace_section(
         return "requirements"
     if snapshot.is_paused_at_checkpoint_1 or snapshot.run_status == "awaiting_approval":
         return "checkpoint_1"
+    if snapshot.current_step in {
+        "writer",
+        "phase_9_completed",
+        "writer_failed",
+        "writer_retry_required",
+    }:
+        return "proposal_draft"
     if snapshot.current_step in {
         "checkpoint_1_approved",
         "parallel_research_and_estimation",
@@ -121,10 +137,24 @@ def _render_active_stage_callout(snapshot: WorkflowSnapshot) -> None:
             title="Action required: Checkpoint 1 approval",
             icon=":material/pause_circle:",
         )
+    elif snapshot.current_step == "phase_9_completed":
+        st.success(
+            "Proposal draft generated and persisted. Phase 10 (Compliance Reviewer) and "
+            "Phase 11 (Checkpoint 2 & DOCX Export) are not yet implemented.",
+            title="Phase 9 complete",
+            icon=":material/check_circle:",
+        )
+    elif snapshot.current_step in {"writer_failed", "writer_retry_required"}:
+        st.error(
+            "Writer generation failed or requires retry. Open Proposal draft to inspect errors "
+            "and retry safely.",
+            title="Writer retry required",
+            icon=":material/refresh:",
+        )
     elif snapshot.current_step == "phase_8_completed":
         st.success(
-            "Researcher and Estimator have both completed and joined. Phase 9 (Writer) and "
-            "Phase 10 (Compliance Reviewer) are not yet implemented.",
+            "Researcher and Estimator have both completed and joined. Open Proposal draft "
+            "to run the Writer agent.",
             title="Phase 8 complete",
             icon=":material/check_circle:",
         )
@@ -749,6 +779,207 @@ def _render_research_and_estimation_section(
                         st.text(f"• {item}")
 
 
+def _execute_writer_action(
+    *,
+    settings: Any,
+    run_id: UUID,
+    effective_actor: str,
+    force_regenerate: bool,
+    spinner_label: str,
+) -> None:
+    """Invoke Writer through Supervisor and display sanitized outcome feedback."""
+    try:
+        router = ProviderRouter.from_settings(settings)
+        lf_client = get_langfuse_client(settings)
+        with st.spinner(spinner_label):
+            outcome = run_phase9_writer(
+                run_id=run_id,
+                router=router,
+                actor=effective_actor,
+                settings=settings,
+                langfuse_client=lf_client,
+                force_regenerate=force_regenerate,
+            )
+        if outcome.reused_draft:
+            st.info("Reused persisted proposal draft (0 new AI calls).")
+        elif outcome.writer_status == "completed":
+            ver = outcome.draft.version if outcome.draft else 1
+            st.success(f"Generated proposal draft v{ver}.")
+        else:
+            st.error(outcome.writer_error or "Writer failed.")
+        st.rerun()
+    except Exception as exc:
+        st.error(f"Proposal generation failed: {format_ui_error(exc)}")
+
+
+def _render_proposal_draft_section(
+    *,
+    settings: Any,
+    effective_actor: str,
+    run: Run,
+    draft: ProposalDraft | None,
+    snapshot: WorkflowSnapshot,
+) -> None:
+    st.subheader("Proposal draft (Writer)")
+    st.caption(
+        "Generates a structured 9-section proposal in the tender language using only "
+        "approved requirements, verified Researcher evidence, and deterministic Estimator figures."
+    )
+
+    join_ready = snapshot.nodes["join_research_and_estimation"].status == "completed"
+    writer_node = snapshot.nodes["writer"]
+
+    with st.container(border=True):
+        m1, m2, m3, m4, m5 = st.columns(5)
+        m1.metric("Writer status", writer_node.status.replace("_", " ").capitalize())
+        m2.metric("Draft version", f"v{draft.version}" if draft is not None else "—")
+        m3.metric(
+            "Proposal language",
+            format_language(draft.language if draft is not None else snapshot.language),
+        )
+        m4.metric(
+            "Generation duration",
+            f"{draft.generation_duration_ms} ms"
+            if draft is not None
+            else (f"{writer_node.duration_ms} ms" if writer_node.duration_ms is not None else "—"),
+        )
+        m5.metric("Writer AI cost", f"${writer_node.cost_usd:.4f}")
+
+        if snapshot.trace_url:
+            st.link_button(
+                "Open Langfuse trace",
+                url=snapshot.trace_url,
+                icon=":material/open_in_new:",
+            )
+
+    if not join_ready:
+        st.info(
+            "Complete Checkpoint 1 approval and the parallel Researcher & Estimator join "
+            "before generating a proposal draft.",
+            icon=":material/lock_clock:",
+        )
+    else:
+        b_col1, b_col2 = st.columns(2)
+        if b_col1.button(
+            "Generate / Resume Proposal Draft",
+            type="primary",
+            icon=":material/edit_document:",
+            key=f"ws_run_writer_{run.id}",
+            width="stretch",
+        ):
+            _execute_writer_action(
+                settings=settings,
+                run_id=run.id,
+                effective_actor=effective_actor,
+                force_regenerate=False,
+                spinner_label="Generating 9-section structured proposal draft...",
+            )
+
+        if draft is not None and b_col2.button(
+            "Regenerate new draft version",
+            icon=":material/refresh:",
+            key=f"ws_regen_writer_{run.id}",
+            width="stretch",
+        ):
+            _execute_writer_action(
+                settings=settings,
+                run_id=run.id,
+                effective_actor=effective_actor,
+                force_regenerate=True,
+                spinner_label="Generating new proposal draft version...",
+            )
+
+    if writer_node.error_summary:
+        st.error(writer_node.error_summary, title="Writer error")
+
+    if draft is None:
+        st.info("No proposal draft generated yet for this run.")
+        return
+
+    with st.container(border=True):
+        v1, v2, v3, v4 = st.columns(4)
+        v1.metric("Validation status", draft.generation_status.replace("_", " ").capitalize())
+        v2.metric("Sections", str(len(draft.sections)))
+        v3.metric("Missing info items", str(len(draft.missing_information)))
+        v4.metric("Unsupported claims", str(len(draft.unsupported_claims)))
+
+        if draft.suspicious_instruction_warnings:
+            st.warning(
+                f"{len(draft.suspicious_instruction_warnings)} suspicious instruction(s) "
+                "detected in source documents (ignored).",
+                icon=":material/security:",
+            )
+            for item in draft.suspicious_instruction_warnings:
+                st.text(f"• {item}")
+
+        if draft.missing_information:
+            with st.expander(
+                f"Missing information ({len(draft.missing_information)})", expanded=False
+            ):
+                for item in draft.missing_information:
+                    st.text(f"• {item}")
+
+        if draft.unsupported_claims:
+            with st.expander(
+                f"Unsupported claim warnings ({len(draft.unsupported_claims)})", expanded=True
+            ):
+                for uc in draft.unsupported_claims:
+                    st.warning(f"[{uc.section_key}] {uc.claim_text} — {uc.reason}")
+
+        if draft.warnings:
+            with st.expander(f"Draft warnings ({len(draft.warnings)})", expanded=False):
+                for w in draft.warnings:
+                    st.text(f"• {w}")
+
+    section_keys = [s.section_key for s in draft.sections]
+    section_titles = {s.section_key: f"{s.section_order}. {s.title}" for s in draft.sections}
+    selected_key: Any = st.selectbox(
+        "Inspect proposal section",
+        options=section_keys,
+        format_func=lambda k: section_titles.get(k, k),
+        key=f"ws_draft_sec_select_{run.id}_{draft.version}",
+    )
+    selected_sec = next((s for s in draft.sections if s.section_key == selected_key), None)
+    if selected_sec is not None:
+        with st.container(border=True):
+            st.markdown(f"### {selected_sec.section_order}. {selected_sec.title}")
+            st.caption(
+                f"Key: `{selected_sec.section_key}` · Status: `{selected_sec.status}` · "
+                f"Language: {format_language(selected_sec.language)}"
+            )
+            if selected_sec.warnings:
+                for w in selected_sec.warnings:
+                    st.warning(w)
+            st.markdown(selected_sec.content)
+
+            if selected_sec.requirement_references:
+                st.caption(
+                    "Requirement references: "
+                    + ", ".join(f"`{rid}`" for rid in selected_sec.requirement_references)
+                )
+            if selected_sec.evidence_references:
+                st.caption(
+                    "Evidence references: "
+                    + ", ".join(f"`{eid}`" for eid in selected_sec.evidence_references)
+                )
+            if selected_sec.claim_references:
+                claim_rows = [
+                    {
+                        "Claim": c.claim_text,
+                        "Evidence ID": c.evidence_id,
+                        "Source Document": c.source_document_title,
+                        "Location": c.source_location,
+                    }
+                    for c in selected_sec.claim_references
+                ]
+                st.dataframe(
+                    pd.DataFrame(claim_rows),
+                    width="stretch",
+                    hide_index=True,
+                    alt="Claim-to-evidence traceability",
+                )
+
+
 def render_page() -> None:
     """Render the unified Tender Analysis Workspace."""
     st.caption(
@@ -873,9 +1104,20 @@ def render_page() -> None:
         approval = get_checkpoint_1_approval(s, run.id)
         research_res = load_research_result(s, run.id)
         estimate_res = load_estimate_result(s, run.id)
+        draft_res = load_proposal_draft(s, run.id)
         agent_dur = get_parallel_branch_duration_ms(s, run.id)
         snapshot = get_workflow_snapshot(s, run_id=run.id, actor=auth_actor, settings=settings)
-        return run, reqs, analysis_res, approval, research_res, estimate_res, agent_dur, snapshot
+        return (
+            run,
+            reqs,
+            analysis_res,
+            approval,
+            research_res,
+            estimate_res,
+            draft_res,
+            agent_dur,
+            snapshot,
+        )
 
     bundle = run_db_or_stop(_load_full_run_state)
     if bundle is None:
@@ -883,7 +1125,17 @@ def render_page() -> None:
         st.stop()
         return
 
-    run, reqs, analysis_res, approval, research_res, estimate_res, agent_dur, wf_snapshot = bundle
+    (
+        run,
+        reqs,
+        analysis_res,
+        approval,
+        research_res,
+        estimate_res,
+        draft_res,
+        agent_dur,
+        wf_snapshot,
+    ) = bundle
 
     # Top Area: Section A (Run overview) + Section B (Live workflow graph) + Active callout
     render_workflow_workspace(wf_snapshot, key_prefix="ws")
@@ -918,7 +1170,7 @@ def render_page() -> None:
             reqs=reqs,
             approval=approval,
         )
-    else:
+    elif active_section == "research_estimation":
         _render_research_and_estimation_section(
             settings=settings,
             effective_actor=effective_actor,
@@ -927,6 +1179,14 @@ def render_page() -> None:
             research_res=research_res,
             estimate_res=estimate_res,
             agent_duration_ms=agent_dur,
+            snapshot=wf_snapshot,
+        )
+    else:
+        _render_proposal_draft_section(
+            settings=settings,
+            effective_actor=effective_actor,
+            run=run,
+            draft=draft_res,
             snapshot=wf_snapshot,
         )
 

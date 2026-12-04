@@ -168,8 +168,8 @@ def test_unified_graph_structure_has_single_dag_and_no_future_placeholders() -> 
         "researcher",
         "estimator",
         "join_research_and_estimation",
+        "writer",
     }.issubset(node_ids)
-    assert "writer" not in node_ids
     assert "compliance_reviewer" not in node_ids
 
     edges = {(e.source, e.target) for e in drawable.edges}
@@ -179,7 +179,8 @@ def test_unified_graph_structure_has_single_dag_and_no_future_placeholders() -> 
     assert ("checkpoint_1_approved", "estimator") in edges
     assert ("researcher", "join_research_and_estimation") in edges
     assert ("estimator", "join_research_and_estimation") in edges
-    assert ("join_research_and_estimation", "__end__") in edges
+    assert ("join_research_and_estimation", "writer") in edges
+    assert ("writer", "__end__") in edges
 
 
 def test_unified_end_to_end_pause_restart_approve_parallel_and_crash_recovery() -> None:
@@ -330,7 +331,7 @@ def test_unified_end_to_end_pause_restart_approve_parallel_and_crash_recovery() 
     assert snap_paused.nodes["human_checkpoint_1"].status == "paused"
     assert snap_paused.nodes["researcher"].status == "waiting"
     assert snap_paused.nodes["estimator"].status == "waiting"
-    assert snap_paused.nodes["writer"].status == "not_implemented"
+    assert snap_paused.nodes["writer"].status == "waiting"
 
     # 3. Edit requirements & approve v2 (simulating app restart using same MemorySaver)
     with session_factory() as s:
@@ -557,7 +558,7 @@ def test_ui_routes_and_live_graph_display_model() -> None:
     assert models["researcher"].status == "completed"
     assert models["estimator"].status == "retry_required"
     assert models["join_research_and_estimation"].status == "retry_required"
-    assert models["writer"].status == "not_implemented"
+    assert models["writer"].status == "waiting"
     assert models["compliance_reviewer"].status == "not_implemented"
 
 

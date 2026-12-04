@@ -36,6 +36,16 @@ _SAFE_METADATA_KEYS = frozenset(
         "calculation_duration_ms",
         "rate_card_version",
         "estimation_template_version",
+        "writer_status",
+        "draft_version",
+        "tender_language",
+        "section_count",
+        "missing_information_count",
+        "unsupported_claims_count",
+        "validation_status",
+        "generation_duration_ms",
+        "retry_count",
+        "reused_draft",
     }
 )
 

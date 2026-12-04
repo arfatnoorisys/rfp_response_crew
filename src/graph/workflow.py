@@ -1,4 +1,4 @@
-"""Unified LangGraph StateGraph (Analyst -> CP1 -> Researcher || Estimator -> Join)."""
+"""Unified LangGraph StateGraph (Analyst -> CP1 -> Researcher || Estimator -> Join -> Writer)."""
 
 from __future__ import annotations
 
@@ -31,6 +31,12 @@ def _route_after_checkpoint_1(
     raise ValueError(f"Invalid checkpoint_1_decision '{decision}' after resume.")
 
 
+def _route_after_parallel_join(state: RFPWorkflowState) -> Literal["writer", "__end__"]:
+    if state.get("parallel_execution_status") == "completed":
+        return "writer"
+    return END
+
+
 def build_rfp_workflow_graph(
     *,
     analyze_and_persist_node: Callable[[RFPWorkflowState], dict[str, Any]],
@@ -40,10 +46,11 @@ def build_rfp_workflow_graph(
     researcher_node: Callable[[RFPWorkflowState], dict[str, Any]],
     estimator_node: Callable[[RFPWorkflowState], dict[str, Any]],
     join_node: Callable[[RFPWorkflowState], dict[str, Any]],
+    writer_node: Callable[[RFPWorkflowState], dict[str, Any]] | None = None,
     checkpointer: BaseCheckpointSaver[Any] | None = None,
     interrupt_before: Sequence[str] | None = None,
 ) -> Any:
-    """Compile the single unified LangGraph StateGraph through Phase 8 parallel join."""
+    """Compile the single unified LangGraph StateGraph through Phase 9 Writer."""
 
     def human_checkpoint_1(state: RFPWorkflowState) -> dict[str, Any]:
         resume_payload = interrupt(
@@ -65,6 +72,12 @@ def build_rfp_workflow_graph(
     builder.add_node("researcher", researcher_node)
     builder.add_node("estimator", estimator_node)
     builder.add_node("join_research_and_estimation", join_node)
+    builder.add_node(
+        "writer",
+        writer_node
+        if writer_node is not None
+        else (lambda _state: {"writer_status": "waiting", "workflow_stage": "phase_8_completed"}),
+    )
 
     builder.add_edge(START, "requirements_analyst")
     builder.add_edge("requirements_analyst", "human_checkpoint_1")
@@ -81,7 +94,15 @@ def build_rfp_workflow_graph(
     builder.add_edge("checkpoint_1_approved", "estimator")
     builder.add_edge("researcher", "join_research_and_estimation")
     builder.add_edge("estimator", "join_research_and_estimation")
-    builder.add_edge("join_research_and_estimation", END)
+    builder.add_conditional_edges(
+        "join_research_and_estimation",
+        _route_after_parallel_join,
+        {
+            "writer": "writer",
+            END: END,
+        },
+    )
+    builder.add_edge("writer", END)
 
     return builder.compile(
         checkpointer=checkpointer,

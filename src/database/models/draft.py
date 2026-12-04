@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 from uuid import UUID
 
 from sqlalchemy import (
@@ -14,6 +14,7 @@ from sqlalchemy import (
     Text,
     UniqueConstraint,
 )
+from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.dialects.postgresql import UUID as PG_UUID
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
@@ -48,5 +49,8 @@ class Draft(UUIDPrimaryKeyMixin, TimestampMixin, Base):
     content: Mapped[str] = mapped_column(Text, nullable=False)
     language: Mapped[str] = mapped_column(String(8), nullable=False, default="en")
     status: Mapped[str] = mapped_column(String(32), nullable=False, default="draft")
+    title: Mapped[str | None] = mapped_column(String(255), nullable=True)
+    section_order: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    section_metadata: Mapped[dict[str, Any] | None] = mapped_column(JSONB, nullable=True)
 
     run: Mapped[Run] = relationship(back_populates="drafts")
