@@ -3,12 +3,15 @@
 from __future__ import annotations
 
 import json
+from collections.abc import Mapping
 from decimal import Decimal
+from typing import Any
 from uuid import UUID
 
 from sqlalchemy import func, select, update
 from sqlalchemy.orm import Session
 
+from src.config import Settings
 from src.database.models.business_config import (
     EstimationTemplate,
     ProposalTemplate,
@@ -21,6 +24,7 @@ from src.schemas.knowledge import (
     ProposalTemplateCreate,
     RateCardCreate,
 )
+from src.services.auth_service import ADMIN_ROLES, require_role
 from src.services.extraction import extract_document
 from src.services.file_validation import validate_uploaded_file
 from src.storage.s3 import S3Storage, business_data_key
@@ -38,8 +42,18 @@ def create_rate_card(
     payload: RateCardCreate,
     *,
     storage: S3Storage | None = None,
+    actor: str | None = None,
+    settings: Settings | None = None,
+    oidc_claims: Mapping[str, Any] | None = None,
 ) -> RateCard:
     """Create a new versioned rate card, optionally activating it for its effective period."""
+    require_role(
+        actor,
+        allowed_roles=ADMIN_ROLES,
+        settings=settings,
+        oidc_claims=oidc_claims,
+        resource_name="rate card management",
+    )
     seen_roles: set[str] = set()
     for entry in payload.entries:
         norm = entry.role.strip().lower()
@@ -91,8 +105,22 @@ def create_rate_card(
     return card
 
 
-def activate_rate_card(session: Session, rate_card_id: UUID) -> RateCard:
+def activate_rate_card(
+    session: Session,
+    rate_card_id: UUID,
+    *,
+    actor: str | None = None,
+    settings: Settings | None = None,
+    oidc_claims: Mapping[str, Any] | None = None,
+) -> RateCard:
     """Approve and activate a rate card, deactivating others for the same effective date."""
+    require_role(
+        actor,
+        allowed_roles=ADMIN_ROLES,
+        settings=settings,
+        oidc_claims=oidc_claims,
+        resource_name="rate card activation",
+    )
     card = session.get(RateCard, rate_card_id)
     if card is None:
         raise LookupError(f"Rate card '{rate_card_id}' not found.")
@@ -117,8 +145,18 @@ def create_estimation_template(
     payload: EstimationTemplateCreate,
     *,
     storage: S3Storage | None = None,
+    actor: str | None = None,
+    settings: Settings | None = None,
+    oidc_claims: Mapping[str, Any] | None = None,
 ) -> EstimationTemplate:
     """Create a new versioned Modules x Roles x Hours + Contingency estimation template."""
+    require_role(
+        actor,
+        allowed_roles=ADMIN_ROLES,
+        settings=settings,
+        oidc_claims=oidc_claims,
+        resource_name="estimation template management",
+    )
     version = _next_version(session, EstimationTemplate)
     serialized_items = [
         {
@@ -166,8 +204,22 @@ def create_estimation_template(
     return tmpl
 
 
-def activate_estimation_template(session: Session, template_id: UUID) -> EstimationTemplate:
+def activate_estimation_template(
+    session: Session,
+    template_id: UUID,
+    *,
+    actor: str | None = None,
+    settings: Settings | None = None,
+    oidc_claims: Mapping[str, Any] | None = None,
+) -> EstimationTemplate:
     """Activate an estimation template version and deactivate previous active versions."""
+    require_role(
+        actor,
+        allowed_roles=ADMIN_ROLES,
+        settings=settings,
+        oidc_claims=oidc_claims,
+        resource_name="estimation template activation",
+    )
     tmpl = session.get(EstimationTemplate, template_id)
     if tmpl is None:
         raise LookupError(f"Estimation template '{template_id}' not found.")
@@ -219,8 +271,18 @@ def create_proposal_template(
     filename: str | None = None,
     file_bytes: bytes | None = None,
     storage: S3Storage | None = None,
+    actor: str | None = None,
+    settings: Settings | None = None,
+    oidc_claims: Mapping[str, Any] | None = None,
 ) -> ProposalTemplate:
     """Create a new versioned fixed-section proposal template, optionally backed by DOCX/MD."""
+    require_role(
+        actor,
+        allowed_roles=ADMIN_ROLES,
+        settings=settings,
+        oidc_claims=oidc_claims,
+        resource_name="proposal template management",
+    )
     sections = [s.strip() for s in payload.sections if s.strip()] or list(DEFAULT_PROPOSAL_SECTIONS)
     version = _next_version(session, ProposalTemplate)
 
@@ -263,8 +325,22 @@ def create_proposal_template(
     return tmpl
 
 
-def activate_proposal_template(session: Session, template_id: UUID) -> ProposalTemplate:
+def activate_proposal_template(
+    session: Session,
+    template_id: UUID,
+    *,
+    actor: str | None = None,
+    settings: Settings | None = None,
+    oidc_claims: Mapping[str, Any] | None = None,
+) -> ProposalTemplate:
     """Activate a proposal template version and deactivate others."""
+    require_role(
+        actor,
+        allowed_roles=ADMIN_ROLES,
+        settings=settings,
+        oidc_claims=oidc_claims,
+        resource_name="proposal template activation",
+    )
     tmpl = session.get(ProposalTemplate, template_id)
     if tmpl is None:
         raise LookupError(f"Proposal template '{template_id}' not found.")

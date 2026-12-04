@@ -12,10 +12,12 @@ from typing import Any, Literal
 from uuid import UUID
 
 from docx import Document
+from docx.document import Document as DocxDocument
 from docx.shared import Pt
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
+from src.config import Settings
 from src.database.models.business_config import ProposalTemplate
 from src.database.models.proposal_export import ProposalExportORM
 from src.database.models.run import Run
@@ -24,6 +26,7 @@ from src.schemas.estimate import EstimateResult
 from src.schemas.proposal import PROPOSAL_SECTION_KEYS, ProposalDraft, format_money
 from src.schemas.proposal_approval import ProposalApprovalRecord, ProposalExportRecord
 from src.services.approval_service import authorize_run_actor
+from src.services.auth_service import ADMIN_ROLES, require_role
 from src.services.proposal_approval_service import load_verified_checkpoint_2_context
 from src.services.proposal_service import resolve_tender_title
 from src.storage.s3 import S3Storage, generated_proposal_key, sanitize_filename
@@ -252,7 +255,7 @@ def _populate_template_table_rows(
     return True
 
 
-def _doc_has_placeholders(doc: Document) -> bool:
+def _doc_has_placeholders(doc: DocxDocument) -> bool:
     for p in doc.paragraphs:
         if "{{" in p.text:
             return True
@@ -265,7 +268,7 @@ def _doc_has_placeholders(doc: Document) -> bool:
 
 
 def _populate_placeholder_template(
-    doc: Document,
+    doc: DocxDocument,
     *,
     draft: ProposalDraft,
     tender_title: str,
@@ -440,7 +443,7 @@ def _populate_placeholder_template(
                                 _replace_placeholders_in_paragraph(p, replacements)
 
 
-def _add_table(doc: Document, headers: list[str], rows: list[list[str]]) -> None:
+def _add_table(doc: DocxDocument, headers: list[str], rows: list[list[str]]) -> None:
     table = doc.add_table(rows=1 + len(rows), cols=len(headers))
     table.style = "Table Grid" if "Table Grid" in doc.styles else table.style
     hdr_cells = table.rows[0].cells
@@ -724,12 +727,22 @@ def get_authorized_export_bytes(
     export_id: UUID,
     storage: S3Storage,
     actor: str | None = None,
+    settings: Settings | None = None,
 ) -> tuple[ProposalExportRecord, bytes]:
     """Authorize actor and return persisted DOCX bytes for a completed export."""
     run = session.get(Run, run_id)
     if run is None:
         raise ProposalExportError(f"Run {run_id} was not found.")
-    authorize_run_actor(run, actor=actor, require_actor=bool(run.created_by))
+    if run.created_by:
+        authorize_run_actor(run, actor=actor, require_actor=True)
+    else:
+        # Unowned/legacy runs must never be downloaded anonymously; require admin role.
+        require_role(
+            actor,
+            allowed_roles=ADMIN_ROLES,
+            settings=settings,
+            resource_name=f"unowned run export {run_id}",
+        )
 
     row = session.get(ProposalExportORM, export_id)
     if row is None or row.run_id != run_id:

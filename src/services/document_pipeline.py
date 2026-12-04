@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from collections.abc import Mapping
+from typing import Any
 from uuid import UUID, uuid4
 
 from sqlalchemy import delete, select
@@ -20,6 +22,7 @@ from src.schemas.knowledge import (
     ExtractionResult,
     SupportedFormat,
 )
+from src.services.auth_service import BENCHMARK_ROLES, require_role
 from src.services.chunking import chunk_extracted_document
 from src.services.extraction import ExtractionError, extract_document
 from src.services.file_validation import validate_uploaded_file
@@ -111,8 +114,22 @@ class DocumentPipelineService:
         mime_type: str | None = None,
         version: int = 1,
         parent_document_id: UUID | None = None,
+        actor: str | None = None,
+        tenant_id: str | None = None,
+        oidc_claims: Mapping[str, Any] | None = None,
     ) -> LibraryDocument:
         """Validate, deduplicate, store in S3, persist metadata, extract, chunk, and embed."""
+        if (
+            metadata.document_type in BENCHMARK_CATEGORIES
+            or metadata.data_classification == "benchmark_confidential"
+        ):
+            require_role(
+                actor,
+                allowed_roles=BENCHMARK_ROLES,
+                settings=self._settings,
+                oidc_claims=oidc_claims,
+                resource_name="benchmark upload",
+            )
         safe_name, fmt, content_hash = validate_uploaded_file(
             filename,
             data,
@@ -156,9 +173,28 @@ class DocumentPipelineService:
             },
         )
 
+        if (
+            metadata.document_type in BENCHMARK_CATEGORIES
+            or metadata.data_classification == "benchmark_confidential"
+        ):
+            visibility = "benchmark_restricted"
+        elif (
+            metadata.document_type in RETRIEVAL_ELIGIBLE_CATEGORIES
+            and metadata.data_classification in RETRIEVAL_ELIGIBLE_CLASSIFICATIONS
+            and metadata.approval_status == "approved"
+        ):
+            visibility = "tenant_shared"
+        else:
+            visibility = "private"
+
         doc = LibraryDocument(
             id=doc_id,
             title=metadata.title.strip(),
+            created_by=actor.strip() if isinstance(actor, str) and actor.strip() else None,
+            tenant_id=tenant_id.strip()
+            if isinstance(tenant_id, str) and tenant_id.strip()
+            else None,
+            visibility=visibility,
             document_type=metadata.document_type,
             data_classification=metadata.data_classification,
             approval_status=metadata.approval_status,

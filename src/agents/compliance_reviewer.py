@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import re
 import time
+from collections.abc import Sequence
 from decimal import Decimal
 from uuid import UUID
 
@@ -454,7 +455,7 @@ def audit_evidence_and_claims(
 def _default_coverage_for_requirement(
     req: WriterRequirementInput,
     row_response: str,
-    sections_referencing: list[str],
+    sections_referencing: Sequence[str],
 ) -> tuple[CoverageStatus, list[str]]:
     gaps: list[str] = []
     status_lower = (req.status or "").strip().lower()
@@ -599,12 +600,15 @@ def run_compliance_reviewer(
         row = row_by_req_id.get(req.requirement_id)
         row_resp = row.proposed_response if row else ""
         ev_refs = list(row.evidence_references) if row else []
-        sec_refs = [
-            s.section_key for s in draft.sections if req.requirement_id in s.requirement_references
+        sec_refs: list[str] = [
+            str(s.section_key)
+            for s in draft.sections
+            if req.requirement_id in s.requirement_references
         ]
         det_cov, det_gaps = _default_coverage_for_requirement(req, row_resp, sec_refs)
 
         llm_eval = llm_req_map.get(req.requirement_id)
+        cov: CoverageStatus
         if row is None:
             cov = "needs_clarification" if det_cov == "needs_clarification" else "not_covered"
             gaps = [

@@ -38,7 +38,7 @@ def render_page() -> None:
         st.stop()
         return
 
-    tenders = run_db_or_stop(list_tenders) or []
+    tenders = run_db_or_stop(lambda s: list_tenders(s, actor=auth_actor, settings=settings)) or []
     if not tenders:
         st.info("No tender documents found. Upload a tender PDF in Document upload first.")
         if st.button("Go to Document upload", icon=":material/upload_file:"):

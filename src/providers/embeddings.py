@@ -67,7 +67,7 @@ class GeminiEmbeddingProvider:
             raise ProviderAuthError("GOOGLE_API_KEY is not configured.", provider="gemini")
         return self._client_factory(
             model=self.model_name,
-            google_api_key=self._api_key,
+            google_api_key=self._api_key,  # type: ignore[call-arg]
             output_dimensionality=self.dimensions,
         )
 

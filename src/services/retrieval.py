@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import time
+from decimal import Decimal
 from uuid import UUID
 
 from sqlalchemy import select
@@ -13,6 +14,12 @@ from src.database.models.evidence_item import EvidenceItem as EvidenceItemORM
 from src.database.models.library_chunk import LibraryChunk
 from src.database.models.library_document import LibraryDocument
 from src.database.models.run import Run
+from src.providers.cost_tracker import (
+    DEFAULT_RUN_BUDGET_USD,
+    calculate_embedding_cost_usd,
+    record_step_cost,
+    reserve_budget_step,
+)
 from src.providers.embeddings import EmbeddingProvider, GeminiEmbeddingProvider
 from src.schemas.evidence import ResearchResult
 from src.schemas.knowledge import (
@@ -150,14 +157,49 @@ class RetrievalService:
         approved_only: bool = True,
         top_k_per_query: int = 4,
         min_similarity: float = 0.35,
+        run_id: UUID | None = None,
+        idempotency_prefix: str | None = None,
+        budget_usd: Decimal = DEFAULT_RUN_BUDGET_USD,
     ) -> tuple[list[RetrievedPassage], int]:
         """Batch-embed multiple targeted queries and return deduplicated passages + duration_ms."""
         cleaned = [q.strip() for q in queries if q and q.strip()]
         if not cleaned or (not include_production and not include_synthetic):
             return [], 0
 
+        embed_cost = calculate_embedding_cost_usd(cleaned)
+        embed_key = (
+            f"{idempotency_prefix}:embeddings"
+            if idempotency_prefix
+            else (f"researcher:{run_id}:embeddings" if run_id else None)
+        )
+        if run_id is not None and embed_key is not None:
+            reserve_budget_step(
+                session,
+                run_id=run_id,
+                agent_name="researcher",
+                step_name="embed_queries",
+                idempotency_key=embed_key,
+                estimated_cost_usd=embed_cost,
+                budget_usd=budget_usd,
+                lock_row=True,
+            )
+
         t0 = time.perf_counter()
         vectors = [self._embedder.embed_query(q) for q in cleaned]
+
+        if run_id is not None and embed_key is not None:
+            record_step_cost(
+                session,
+                run_id=run_id,
+                agent_name="researcher",
+                step_name="embed_queries",
+                idempotency_key=embed_key,
+                status="completed",
+                provider="gemini",
+                model=getattr(self._embedder, "model_name", "gemini-embedding-001"),
+                cost_usd=embed_cost,
+                duration_ms=int((time.perf_counter() - t0) * 1000),
+            )
 
         best_by_chunk: dict[UUID, RetrievedPassage] = {}
         for vec in vectors:
@@ -228,29 +270,29 @@ def save_research_result(
 
     persisted: list[EvidenceItemORM] = []
     for item in bound.evidence_items:
-        row = by_eid.get(item.evidence_id)
-        if row is None:
-            row = EvidenceItemORM(run_id=run_id, evidence_id=item.evidence_id)
-            session.add(row)
-        row.requirements_version = item.requirements_version
-        row.related_requirement_ids = list(item.related_requirement_ids)
-        row.source_document_id = item.source_document_id
-        row.source_chunk_id = item.source_chunk_id
-        row.source_document_title = item.source_document_title
-        row.source_document_type = item.source_document_type
-        row.data_classification = item.data_classification
-        row.original_language = item.original_language
-        row.exact_excerpt = item.exact_excerpt
-        row.page_start = item.page_start
-        row.page_end = item.page_end
-        row.section_heading = item.section_heading
-        row.source_location = item.source_location
-        row.proposal_section = item.proposal_section
-        row.relevance_score = item.relevance_score
-        row.retrieval_method = item.retrieval_method
-        row.supporting_explanation = item.supporting_explanation
-        row.verification_status = item.verification_status
-        persisted.append(row)
+        target_row = by_eid.get(item.evidence_id)
+        if target_row is None:
+            target_row = EvidenceItemORM(run_id=run_id, evidence_id=item.evidence_id)
+            session.add(target_row)
+        target_row.requirements_version = item.requirements_version
+        target_row.related_requirement_ids = list(item.related_requirement_ids)
+        target_row.source_document_id = item.source_document_id
+        target_row.source_chunk_id = item.source_chunk_id
+        target_row.source_document_title = item.source_document_title
+        target_row.source_document_type = item.source_document_type
+        target_row.data_classification = item.data_classification
+        target_row.original_language = item.original_language
+        target_row.exact_excerpt = item.exact_excerpt
+        target_row.page_start = item.page_start
+        target_row.page_end = item.page_end
+        target_row.section_heading = item.section_heading
+        target_row.source_location = item.source_location
+        target_row.proposal_section = item.proposal_section
+        target_row.relevance_score = item.relevance_score
+        target_row.retrieval_method = item.retrieval_method
+        target_row.supporting_explanation = item.supporting_explanation
+        target_row.verification_status = item.verification_status
+        persisted.append(target_row)
 
     session.flush()
     return persisted

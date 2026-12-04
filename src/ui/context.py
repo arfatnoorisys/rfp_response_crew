@@ -2,7 +2,8 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
+from typing import Any
 
 import streamlit as st
 from sqlalchemy.exc import OperationalError, ProgrammingError
@@ -12,6 +13,12 @@ from src.config import Settings, get_settings
 from src.database.session import session_scope
 from src.observability.langfuse_client import redact_string
 from src.providers.embeddings import GeminiEmbeddingProvider
+from src.services.auth_service import (
+    AuthContext,
+    AuthorizationError,
+    Role,
+    require_role,
+)
 from src.services.document_pipeline import DocumentPipelineService
 from src.services.retrieval import RetrievalService
 from src.storage.s3 import S3Storage
@@ -69,6 +76,44 @@ def require_production_auth(
             return None
         return "dev-authenticated"
     return None
+
+
+def get_oidc_claims() -> Mapping[str, Any] | None:
+    """Return trusted OIDC claims from st.user when logged in."""
+    user_obj = getattr(st, "user", None)
+    if getattr(user_obj, "is_logged_in", None) is not True:
+        return None
+    if isinstance(user_obj, Mapping):
+        return user_obj
+    try:
+        return dict(vars(user_obj))
+    except TypeError:
+        return None
+
+
+def require_role_auth(
+    settings: Settings | None = None,
+    *,
+    allowed_roles: frozenset[Role],
+    resource_label: str = "this area",
+) -> tuple[AuthContext, Mapping[str, Any] | None]:
+    """Enforce OIDC authentication + server-side RBAC in Streamlit pages."""
+    active = settings or get_cached_settings()
+    actor = require_production_auth(active, resource_label=resource_label)
+    claims = get_oidc_claims()
+    try:
+        ctx = require_role(
+            actor,
+            allowed_roles=allowed_roles,
+            settings=active,
+            oidc_claims=claims,
+            resource_name=resource_label,
+        )
+    except AuthorizationError as exc:
+        st.error(str(exc), icon=":material/lock:")
+        st.stop()
+        raise  # unreachable in Streamlit; satisfies static analysis
+    return ctx, claims
 
 
 @st.cache_resource(max_entries=1)

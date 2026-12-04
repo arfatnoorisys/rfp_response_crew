@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import io
 import re
+from collections.abc import Mapping
 from difflib import SequenceMatcher
+from typing import Any
 from uuid import UUID
 
 import openpyxl
@@ -12,9 +14,11 @@ from pydantic import BaseModel, Field
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
+from src.config import Settings
 from src.database.models.library_document import LibraryDocument
 from src.schemas.analysis_result import TenderAnalysisResult
 from src.schemas.requirement import Requirement, RequirementPriority
+from src.services.auth_service import BENCHMARK_ROLES, require_role
 from src.services.file_validation import validate_zip_archive
 from src.storage.s3 import S3Storage
 
@@ -150,8 +154,19 @@ def parse_answer_key_xlsx(data: bytes, *, max_size_mb: int = 50) -> list[GoldReq
 def get_answer_key_for_tender(
     session: Session,
     tender_document_id: UUID,
+    *,
+    actor: str | None = None,
+    settings: Settings | None = None,
+    oidc_claims: Mapping[str, Any] | None = None,
 ) -> LibraryDocument | None:
     """Load the latest answer-key document associated with a tender (evaluation-only)."""
+    require_role(
+        actor,
+        allowed_roles=BENCHMARK_ROLES,
+        settings=settings,
+        oidc_claims=oidc_claims,
+        resource_name="benchmark answer keys",
+    )
     stmt = (
         select(LibraryDocument)
         .where(
@@ -277,9 +292,18 @@ def evaluate_tender_from_storage(
     storage: S3Storage,
     analysis: TenderAnalysisResult,
     tender_title: str,
+    actor: str | None = None,
+    settings: Settings | None = None,
+    oidc_claims: Mapping[str, Any] | None = None,
 ) -> TenderBenchmarkReport:
     """Load the tender's isolated answer key from S3 and compute benchmark metrics."""
-    ak_doc = get_answer_key_for_tender(session, analysis.tender_document_id)
+    ak_doc = get_answer_key_for_tender(
+        session,
+        analysis.tender_document_id,
+        actor=actor,
+        settings=settings,
+        oidc_claims=oidc_claims,
+    )
     if ak_doc is None:
         return TenderBenchmarkReport(
             tender_document_id=analysis.tender_document_id,

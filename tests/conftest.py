@@ -26,6 +26,9 @@ def isolated_env(monkeypatch: pytest.MonkeyPatch) -> None:
         "LANGFUSE_SECRET_KEY",
         "LANGFUSE_HOST",
         "SECRET_KEY",
+        "ADMIN_USERS",
+        "EVALUATOR_USERS",
+        "OIDC_ROLE_CLAIM",
     ):
         monkeypatch.delenv(key, raising=False)
 

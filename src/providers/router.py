@@ -6,7 +6,7 @@ import time
 from collections.abc import Callable, Mapping
 from decimal import Decimal
 from typing import Any, Literal
-from uuid import UUID, uuid4
+from uuid import UUID
 
 from pydantic import BaseModel
 from sqlalchemy.orm import Session
@@ -25,6 +25,7 @@ from src.providers.base import (
     LLMResponse,
     ProviderError,
     ProviderName,
+    ProviderTimeoutError,
     TokenUsage,
 )
 from src.providers.cloudflare import CloudflareProvider
@@ -33,9 +34,10 @@ from src.providers.cost_tracker import (
     DEFAULT_RUN_BUDGET_USD,
     ModelPricing,
     calculate_cost_usd,
-    check_run_budget,
+    estimate_max_request_cost_usd,
     get_completed_step,
     record_step_cost,
+    reserve_budget_step,
 )
 from src.providers.gemini import GeminiProvider
 
@@ -157,23 +159,38 @@ class ProviderRouter:
         route = self.get_route(agent)
         assert route.provider is not None
 
-        effective_key = idempotency_key
+        effective_key = idempotency_key.strip() if isinstance(idempotency_key, str) else ""
+        primary_request = request.model_copy(update={"model": request.model or route.model})
+        reserved_cost = Decimal("0.000000")
         if session is not None and run_id is not None:
-            if effective_key:
-                existing = get_completed_step(session, run_id, effective_key)
-                if existing is not None:
-                    return self._response_from_step(existing, request.response_schema)
-            else:
-                # Always persist cost/failure when tracking a run, even without caller key.
-                effective_key = f"{agent}:{uuid4()}"
-            check_run_budget(
+            if not effective_key:
+                raise ValueError(
+                    "Tracked ProviderRouter.invoke calls require a deterministic idempotency_key."
+                )
+            existing = get_completed_step(session, run_id, effective_key)
+            if existing is not None:
+                return self._response_from_step(existing, request.response_schema)
+            input_chars = len(primary_request.user_prompt) + len(
+                primary_request.system_prompt or ""
+            )
+            reserved_cost = estimate_max_request_cost_usd(
+                route.provider,
+                primary_request.model,
+                input_chars=input_chars,
+                max_output_tokens=primary_request.max_tokens,
+                pricing=self._pricing,
+            )
+            reserve_budget_step(
                 session,
-                run_id,
+                run_id=run_id,
+                agent_name=agent,
+                step_name=step_name or agent,
+                idempotency_key=effective_key,
+                estimated_cost_usd=reserved_cost,
                 budget_usd=self._budget_usd,
                 lock_row=lock_budget_check,
             )
 
-        primary_request = request.model_copy(update={"model": request.model or route.model})
         attempts = 0
         lf_client = self._langfuse_client if run_id is not None else None
         with observe_llm_generation(
@@ -210,6 +227,11 @@ class ProviderRouter:
                             attempts=total_attempts,
                             provider=route.fallback_provider,
                         )
+                        failure_cost = (
+                            reserved_cost
+                            if isinstance(fb_exc, ProviderTimeoutError)
+                            else Decimal("0")
+                        )
                         self._record_failure(
                             session=session,
                             run_id=run_id,
@@ -220,6 +242,7 @@ class ProviderRouter:
                             model=route.fallback_model,
                             attempts=total_attempts,
                             error_message=str(fb_exc),
+                            cost_usd=failure_cost,
                         )
                         raise
                 else:
@@ -229,6 +252,9 @@ class ProviderRouter:
                         exc,
                         attempts=total_attempts,
                         provider=route.provider,
+                    )
+                    failure_cost = (
+                        reserved_cost if isinstance(exc, ProviderTimeoutError) else Decimal("0")
                     )
                     self._record_failure(
                         session=session,
@@ -240,6 +266,7 @@ class ProviderRouter:
                         model=primary_request.model,
                         attempts=total_attempts,
                         error_message=str(exc),
+                        cost_usd=failure_cost,
                     )
                     raise
 
@@ -350,6 +377,7 @@ class ProviderRouter:
         model: str | None,
         attempts: int,
         error_message: str,
+        cost_usd: Decimal = Decimal("0"),
     ) -> None:
         if session is None or run_id is None or not idempotency_key:
             return
@@ -363,7 +391,7 @@ class ProviderRouter:
             status="failed",
             provider=provider,
             model=model,
-            cost_usd=Decimal("0"),
+            cost_usd=cost_usd,
             attempt_number=max(1, attempts),
             error_message=sanitized,
         )
@@ -379,7 +407,7 @@ class ProviderRouter:
         if response_schema is not None and "structured_output" in output_data:
             structured = response_schema.model_validate(output_data["structured_output"])
         provider_val: ProviderName = (
-            step.model_provider if step.model_provider in ("gemini", "cloudflare") else "gemini"
+            "cloudflare" if step.model_provider == "cloudflare" else "gemini"
         )
         model_val = step.model_name or ""
         duration_ms = 0

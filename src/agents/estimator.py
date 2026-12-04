@@ -5,7 +5,7 @@ from __future__ import annotations
 import json
 import math
 from decimal import Decimal
-from typing import Literal
+from typing import Any, Literal
 from uuid import UUID
 
 from pydantic import BaseModel, Field, field_validator
@@ -112,7 +112,7 @@ def run_estimator(
     rates_by_role = extract_hourly_rates(rate_card)
 
     tender_lang: Literal["en", "fr"] = "fr" if run.language == "fr" else "en"
-    contradictions = []
+    contradictions: list[Any] = []
     if isinstance(run.analysis_result, dict):
         contradictions = run.analysis_result.get("contradictions") or []
 

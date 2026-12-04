@@ -17,6 +17,7 @@ from src.database.models.run_step import RunStep
 from src.providers.base import BudgetExceededError, TokenUsage
 
 DEFAULT_RUN_BUDGET_USD = Decimal("3.00")
+DEFAULT_EMBEDDING_PER_MILLION_TOKENS = Decimal("0.15")
 _ONE_MILLION = Decimal("1000000")
 _COST_QUANTUM = Decimal("0.000001")
 
@@ -103,6 +104,112 @@ def check_run_budget(
             f"Run {run_id} has reached or exceeded the USD {budget_usd} budget (spent: {spent})."
         )
     return (budget_usd - spent).quantize(_COST_QUANTUM)
+
+
+def estimate_max_request_cost_usd(
+    provider: str,
+    model: str | None,
+    *,
+    input_chars: int,
+    max_output_tokens: int | None = None,
+    pricing: Mapping[tuple[str, str], ModelPricing] | None = None,
+) -> Decimal:
+    """Estimate conservative upper-bound USD cost for a pending LLM call."""
+    table = pricing if pricing is not None else DEFAULT_MODEL_PRICING
+    model_pricing = table.get((provider, model or "")) if model else None
+    if model_pricing is None:
+        # Conservative fallback when model pricing is not in table
+        model_pricing = ModelPricing(
+            input_per_million=Decimal("1.25"),
+            output_per_million=Decimal("10.00"),
+        )
+    est_input_tokens = Decimal(max(1, input_chars // 3))
+    est_output_tokens = Decimal(max_output_tokens if max_output_tokens is not None else 4096)
+    total = (est_input_tokens / _ONE_MILLION) * model_pricing.input_per_million + (
+        est_output_tokens / _ONE_MILLION
+    ) * model_pricing.output_per_million
+    return total.quantize(_COST_QUANTUM)
+
+
+def calculate_embedding_cost_usd(
+    texts: list[str],
+    *,
+    rate_per_million_tokens: Decimal = DEFAULT_EMBEDDING_PER_MILLION_TOKENS,
+) -> Decimal:
+    """Estimate USD cost for embedding a list of texts using conservative token count."""
+    if not texts:
+        return Decimal("0.000000")
+    est_tokens = Decimal(sum(max(1, len(t) // 4) for t in texts))
+    return ((est_tokens / _ONE_MILLION) * rate_per_million_tokens).quantize(_COST_QUANTUM)
+
+
+def reserve_budget_step(
+    session: Session,
+    *,
+    run_id: UUID,
+    agent_name: str,
+    step_name: str,
+    idempotency_key: str,
+    estimated_cost_usd: Decimal,
+    budget_usd: Decimal = DEFAULT_RUN_BUDGET_USD,
+    lock_row: bool = True,
+) -> tuple[RunStep, bool]:
+    """Atomically reserve budget on a RunStep under a Run row lock before a paid AI call.
+
+    Returns (step, already_completed). Raises BudgetExceededError if spent + reserved +
+    estimated_cost_usd would exceed budget_usd.
+    """
+    if lock_row:
+        session.execute(select(Run.id).where(Run.id == run_id).with_for_update())
+
+    existing = session.execute(
+        select(RunStep).where(
+            RunStep.run_id == run_id,
+            RunStep.idempotency_key == idempotency_key,
+        )
+    ).scalar_one_or_none()
+
+    if existing is not None and existing.status == "completed":
+        return existing, True
+
+    reserved = max(Decimal("0"), estimated_cost_usd).quantize(_COST_QUANTUM)
+    current_total = get_run_total_cost(session, run_id)
+    prior_step_cost = (
+        Decimal(existing.cost_usd or 0).quantize(_COST_QUANTUM)
+        if existing is not None
+        else Decimal("0.000000")
+    )
+    projected = current_total - prior_step_cost + reserved
+    if projected > budget_usd:
+        raise BudgetExceededError(
+            f"Run {run_id} would exceed USD {budget_usd} budget "
+            f"(committed/reserved: {current_total - prior_step_cost}, requested: {reserved})."
+        )
+
+    now = datetime.now(UTC)
+    if existing is not None:
+        existing.status = "running"
+        existing.cost_usd = reserved
+        existing.started_at = now
+        existing.error_message = None
+        step = existing
+    else:
+        step = RunStep(
+            run_id=run_id,
+            agent_name=agent_name,
+            step_name=step_name,
+            status="running",
+            cost_usd=reserved,
+            idempotency_key=idempotency_key,
+            started_at=now,
+        )
+        session.add(step)
+
+    session.flush()
+    run = session.get(Run, run_id)
+    if run is not None:
+        run.total_cost_usd = get_run_total_cost(session, run_id)
+    return step, False
 
 
 def get_completed_step(

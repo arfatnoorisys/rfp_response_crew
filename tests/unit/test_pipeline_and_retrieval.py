@@ -193,7 +193,7 @@ def test_retrieval_service_enforces_benchmark_and_archive_isolation() -> None:
     assert "library_documents.is_latest IS true" in sql_text
 
 
-def test_deterministic_estimation_and_rate_card_validation() -> None:
+def test_deterministic_estimation_and_rate_card_validation(default_settings: Settings) -> None:
     """Rate cards reject negative rates/duplicates and estimation math is deterministic."""
     with pytest.raises(ValidationError):
         RateCardEntry(role="Tech Lead", hourly_rate_usd=Decimal("-10"))
@@ -210,6 +210,7 @@ def test_deterministic_estimation_and_rate_card_validation() -> None:
                     RateCardEntry(role="tech lead", hourly_rate_usd=Decimal("120")),
                 ],
             ),
+            settings=default_settings,
         )
 
     items = [
