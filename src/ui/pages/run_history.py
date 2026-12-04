@@ -1,4 +1,4 @@
-"""Run History page: inspect previous tender runs and open any run in the unified workspace."""
+"""Run History page: inspect previous tender runs and open any run in the workspace."""
 
 from __future__ import annotations
 
@@ -23,6 +23,12 @@ _WORKSPACE_PAGE = Path(__file__).resolve().parent / "tender_analysis.py"
 
 
 def _format_outcome(status: str, current_step: str | None) -> str:
+    if current_step == "proposal_exported":
+        return "DOCX ready"
+    if current_step == "checkpoint_2_pending":
+        return "Awaiting final approval"
+    if current_step == "checkpoint_2_rejected":
+        return "Rejected at final approval"
     if current_step == "phase_8_completed":
         return "Research & estimation complete"
     if status == "rejected":
@@ -37,12 +43,12 @@ def _format_outcome(status: str, current_step: str | None) -> str:
 def render_page() -> None:
     """Render the Run History table and workspace launcher."""
     st.caption(
-        "Review previous tender processing runs, AI costs, durations, and outcomes. "
+        "Review previous tender runs, current outcomes, and AI budget usage. "
         "Open any run in the Tender Analysis Workspace."
     )
 
     settings = get_cached_settings()
-    auth_actor = require_production_auth(settings, resource_label="Run history")
+    auth_actor = require_production_auth(settings, resource_label="Run History")
     if not is_database_configured(settings):
         st.warning("Database is not configured (`DATABASE_URL`).", icon=":material/database:")
         st.stop()
@@ -56,7 +62,7 @@ def render_page() -> None:
     ) or ([], [])
 
     if not runs:
-        st.info("No tender runs recorded yet. Start one from New run.")
+        st.info("No tender runs recorded yet. Start one from New Tender.")
         st.stop()
         return
 
@@ -65,28 +71,20 @@ def render_page() -> None:
     run_labels: dict[str, str] = {}
     for r in runs:
         title = tender_titles.get(r.tender_document_id, r.name or r.tender_filename)
-        duration_text = "—"
-        if r.started_at is not None:
-            end_ref = r.completed_at or r.updated_at
-            if end_ref is not None:
-                ms = max(0, int((end_ref - r.started_at).total_seconds() * 1000))
-                duration_text = f"{ms} ms"
         created_str = r.created_at.astimezone(UTC).strftime("%d/%m/%Y %H:%M UTC")
         outcome = _format_outcome(r.status, r.current_step)
+        short_ref = f"Run #{str(r.id)[:8].upper()}"
         rows.append(
             {
-                "Run ID": str(r.id)[:8],
+                "Run": short_ref,
                 "Tender": title,
                 "Language": format_language(r.language),
-                "Status": r.status.replace("_", " ").capitalize(),
-                "Stage": (r.current_step or r.status).replace("_", " ").capitalize(),
-                "Cost (USD)": f"${r.total_cost_usd:.4f}",
-                "Duration": duration_text,
                 "Outcome": outcome,
+                "AI Cost (USD)": f"${r.total_cost_usd:.2f}",
                 "Created": created_str,
             }
         )
-        run_labels[str(r.id)] = f"{str(r.id)[:8]} · {title} · {outcome}"
+        run_labels[str(r.id)] = f"{short_ref} · {title} · {outcome}"
 
     st.dataframe(
         pd.DataFrame(rows),

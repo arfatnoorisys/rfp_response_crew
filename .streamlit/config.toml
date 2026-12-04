@@ -1,6 +1,24 @@
 [theme]
+base = "light"
+primaryColor = "#1D4ED8"
+linkColor = "#1D4ED8"
+backgroundColor = "#F8FAFC"
+secondaryBackgroundColor = "#FFFFFF"
+textColor = "#0F172A"
+borderColor = "#E2E8F0"
 font = "sans-serif"
 baseFontSize = 14
 headingFontSizes = ["1.6rem", "1.25rem", "1.05rem"]
+baseRadius = "0.5rem"
+showWidgetBorder = true
+showSidebarBorder = true
 paddingTop = "1.5rem"
 paddingBottom = "2rem"
+
+[theme.sidebar]
+backgroundColor = "#FFFFFF"
+secondaryBackgroundColor = "#F1F5F9"
+textColor = "#0F172A"
+borderColor = "#E2E8F0"
+primaryColor = "#1D4ED8"
+linkColor = "#1D4ED8"

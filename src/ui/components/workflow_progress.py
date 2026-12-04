@@ -1,0 +1,262 @@
+"""Business-first 7-stage workflow progress and status summary component."""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+from datetime import datetime
+from typing import Literal
+
+import streamlit as st
+
+from src.agents.supervisor import NodeStatus, WorkflowSnapshot
+from src.ui.context import format_language
+
+StageState = Literal["completed", "current", "waiting", "failed", "rejected"]
+
+
+@dataclass(frozen=True, slots=True)
+class WorkflowStageItem:
+    """Single stage in the 7-step business workflow stepper."""
+
+    order: int
+    title: str
+    section_key: str
+    state: StageState
+    state_label: str
+    icon: str
+    badge_color: str
+
+
+@dataclass(frozen=True, slots=True)
+class WorkspaceProgress:
+    """High-level business progress summary derived from WorkflowSnapshot."""
+
+    short_run_ref: str
+    tender_name: str
+    language_label: str
+    overall_status_label: str
+    overall_status_color: str
+    current_stage_label: str
+    completed_stages: int
+    total_stages: int
+    stages: tuple[WorkflowStageItem, ...]
+
+
+_STATE_META: dict[StageState, tuple[str, str, str]] = {
+    "completed": ("Completed", ":material/check_circle:", "green"),
+    "current": ("In progress", ":material/radio_button_checked:", "blue"),
+    "waiting": ("Waiting", ":material/radio_button_unchecked:", "gray"),
+    "failed": ("Attention needed", ":material/error:", "red"),
+    "rejected": ("Rejected", ":material/cancel:", "orange"),
+}
+
+
+def _map_node_state(status: NodeStatus, *, is_current_hint: bool = False) -> StageState:
+    if status == "completed":
+        return "completed"
+    if status in {"failed", "retry_required"}:
+        return "failed"
+    if status in {"running", "paused"} or is_current_hint:
+        return "current"
+    return "waiting"
+
+
+def _stage(
+    order: int,
+    title: str,
+    section_key: str,
+    state: StageState,
+) -> WorkflowStageItem:
+    label, icon, color = _STATE_META[state]
+    return WorkflowStageItem(
+        order=order,
+        title=title,
+        section_key=section_key,
+        state=state,
+        state_label=label,
+        icon=icon,
+        badge_color=color,
+    )
+
+
+def build_seven_stage_progress(snapshot: WorkflowSnapshot) -> WorkspaceProgress:
+    """Project authoritative WorkflowSnapshot into 7 nontechnical proposal stages."""
+    nodes = snapshot.nodes
+    step = snapshot.current_step or ""
+
+    # 1. Requirements Analysis
+    s1 = _map_node_state(nodes["requirements_analyst"].status)
+
+    # 2. Requirements Approval (Checkpoint 1)
+    cp1_node = nodes["human_checkpoint_1"]
+    if snapshot.run_status == "rejected" and step in {"checkpoint_1_rejected", ""}:
+        s2: StageState = "rejected"
+    elif snapshot.is_paused_at_checkpoint_1 or snapshot.run_status == "awaiting_approval":
+        s2 = "current"
+    else:
+        s2 = _map_node_state(cp1_node.status)
+
+    # 3. Research and Estimation
+    r_stat = nodes["researcher"].status
+    e_stat = nodes["estimator"].status
+    j_stat = nodes["join_research_and_estimation"].status
+    if "failed" in (r_stat, e_stat, j_stat) or "retry_required" in (r_stat, e_stat, j_stat):
+        s3: StageState = "failed"
+    elif j_stat == "completed" or (r_stat == "completed" and e_stat == "completed"):
+        s3 = "completed"
+    elif (
+        "running" in (r_stat, e_stat)
+        or step in {"checkpoint_1_approved", "parallel_research_and_estimation"}
+        or (s2 == "completed" and step == "phase_8_completed")
+    ):
+        s3 = "current"
+    else:
+        s3 = "waiting"
+
+    # 4. Proposal Draft
+    w_stat = nodes["writer"].status
+    if w_stat in {"failed", "retry_required"} or step in {"writer_failed", "writer_retry_required"}:
+        s4: StageState = "failed"
+    elif w_stat == "completed" or step in {
+        "phase_9_completed",
+        "compliance_reviewer",
+        "checkpoint_2_pending",
+        "checkpoint_2_approved",
+        "proposal_exported",
+    }:
+        s4 = "completed"
+    elif w_stat == "running" or step in {
+        "writer",
+        "writer_correction_required",
+        "phase_8_completed",
+    }:
+        s4 = "current"
+    else:
+        s4 = "waiting"
+
+    # 5. Compliance Review
+    c_stat = nodes["compliance_reviewer"].status
+    if c_stat in {"failed", "retry_required"} or step == "review_failed":
+        s5: StageState = "failed"
+    elif c_stat == "completed" or step in {
+        "checkpoint_2_pending",
+        "checkpoint_2_approved",
+        "proposal_exported",
+    }:
+        s5 = "completed"
+    elif c_stat == "running" or step in {"compliance_reviewer", "phase_9_completed"}:
+        s5 = "current"
+    else:
+        s5 = "waiting"
+
+    # 6. Final Approval (Checkpoint 2)
+    cp2_stat = nodes["checkpoint_2"].status
+    if step == "checkpoint_2_rejected":
+        s6: StageState = "rejected"
+    elif snapshot.is_paused_at_checkpoint_2 or step == "checkpoint_2_pending":
+        s6 = "current"
+    elif cp2_stat == "completed" or step in {"checkpoint_2_approved", "proposal_exported"}:
+        s6 = "completed"
+    else:
+        s6 = "waiting"
+
+    # 7. DOCX Export
+    if step == "proposal_exported":
+        s7: StageState = "completed"
+    elif step == "checkpoint_2_approved":
+        s7 = "current"
+    else:
+        s7 = "waiting"
+
+    stages = (
+        _stage(1, "Requirements Analysis", "requirements", s1),
+        _stage(2, "Requirements Approval", "checkpoint_1", s2),
+        _stage(3, "Research & Estimation", "research_estimation", s3),
+        _stage(4, "Proposal Draft", "proposal_draft", s4),
+        _stage(5, "Compliance Review", "compliance_review", s5),
+        _stage(6, "Final Approval", "checkpoint_2_export", s6),
+        _stage(7, "DOCX Export", "checkpoint_2_export", s7),
+    )
+
+    completed_count = sum(1 for stg in stages if stg.state == "completed")
+    current_stage = next(
+        (stg.title for stg in stages if stg.state in {"current", "failed", "rejected"}),
+        "Complete" if completed_count == len(stages) else "Requirements Analysis",
+    )
+
+    if step == "proposal_exported":
+        overall_label, overall_color = "Proposal Ready", "green"
+    elif snapshot.run_status == "rejected" or step == "checkpoint_2_rejected":
+        overall_label, overall_color = "Rejected", "orange"
+    elif snapshot.run_status == "failed" or any(stg.state == "failed" for stg in stages):
+        overall_label, overall_color = "Needs Attention", "red"
+    elif snapshot.is_paused_at_checkpoint_1 or snapshot.is_paused_at_checkpoint_2:
+        overall_label, overall_color = "Awaiting Your Approval", "orange"
+    else:
+        overall_label, overall_color = "In Progress", "blue"
+
+    return WorkspaceProgress(
+        short_run_ref=f"Run #{str(snapshot.run_id)[:8].upper()}",
+        tender_name=snapshot.tender_name or "Untitled Tender",
+        language_label=format_language(snapshot.language),
+        overall_status_label=overall_label,
+        overall_status_color=overall_color,
+        current_stage_label=current_stage,
+        completed_stages=completed_count,
+        total_stages=len(stages),
+        stages=stages,
+    )
+
+
+def _format_updated(dt: datetime | None) -> str:
+    if dt is None:
+        return "—"
+    return dt.strftime("%d/%m/%Y %H:%M")
+
+
+def render_status_and_progress(snapshot: WorkflowSnapshot) -> WorkspaceProgress:
+    """Render the business-friendly status summary card and 7-stage responsive stepper."""
+    progress = build_seven_stage_progress(snapshot)
+
+    with st.container(border=True):
+        top_left, top_right = st.columns([4, 1], vertical_alignment="center")
+        with top_left:
+            st.markdown(f"### {progress.tender_name}")
+            with st.container(horizontal=True):
+                st.badge(progress.short_run_ref, color="gray")
+                st.badge(progress.language_label, icon=":material/translate:", color="blue")
+                st.badge(progress.overall_status_label, color=progress.overall_status_color)
+        with top_right:
+            if st.button(
+                "Refresh status",
+                icon=":material/refresh:",
+                key=f"ws_refresh_{snapshot.run_id}",
+                width="stretch",
+            ):
+                st.rerun()
+
+        with st.grid(4, min_column_width=160):
+            st.metric("Current stage", progress.current_stage_label, border=True)
+            st.metric(
+                "Workflow progress",
+                f"{progress.completed_stages} of {progress.total_stages} stages",
+                border=True,
+            )
+            st.metric(
+                "AI budget used",
+                f"${snapshot.total_cost_usd:.2f} / ${snapshot.budget_usd:.2f}",
+                help=f"Remaining AI budget: ${snapshot.remaining_budget_usd:.2f}",
+                border=True,
+            )
+            st.metric("Last updated", _format_updated(snapshot.last_updated_at), border=True)
+
+        st.progress(progress.completed_stages / progress.total_stages)
+
+        # Responsive 7-stage stepper: horizontal on desktop, wraps cleanly on tablet/mobile.
+        with st.grid(7, min_column_width=130, gap="small"):
+            for stg in progress.stages:
+                with st.container(border=True):
+                    st.markdown(f"{stg.icon} **{stg.order}. {stg.title}**")
+                    st.badge(stg.state_label, color=stg.badge_color)
+
+    return progress
