@@ -62,7 +62,10 @@ def render_proposal_section(
         "approved for client issue until it passes Compliance Review and Final Approval."
     )
 
-    join_ready = snapshot.nodes["join_research_and_estimation"].status == "completed"
+    join_ready = (
+        snapshot.nodes["researcher"].status == "completed"
+        and snapshot.nodes["estimator"].status == "completed"
+    ) or snapshot.nodes["join_research_and_estimation"].status == "completed"
     writer_node = snapshot.nodes["writer"]
 
     if not join_ready:

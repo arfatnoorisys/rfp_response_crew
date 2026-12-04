@@ -140,12 +140,17 @@ def build_seven_stage_progress(snapshot: WorkflowSnapshot) -> WorkspaceProgress:
         "proposal_exported",
     }:
         s4 = "completed"
-    elif w_stat == "running" or step in {
-        "writer",
-        "proposal_draft",
-        "writer_correction_required",
-        "phase_8_completed",
-    }:
+    elif (
+        w_stat == "running"
+        or step
+        in {
+            "writer",
+            "proposal_draft",
+            "writer_correction_required",
+            "phase_8_completed",
+        }
+        or (s3 == "completed" and w_stat == "waiting")
+    ):
         s4 = "current"
     else:
         s4 = "waiting"
@@ -257,7 +262,7 @@ def render_status_and_progress(snapshot: WorkflowSnapshot) -> WorkspaceProgress:
             ):
                 st.rerun()
 
-        with st.grid(4, min_column_width=160):
+        with st.grid(4, min_column_width=200):
             st.metric("Current stage", progress.current_stage_label, border=True)
             st.metric(
                 "Workflow progress",

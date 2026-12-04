@@ -348,7 +348,7 @@ def get_workflow_snapshot(
         e_summary = None
 
     p_raw = run.parallel_execution_status or "pending"
-    if r_status == "completed" and e_status == "completed" and p_raw == "completed":
+    if r_status == "completed" and e_status == "completed":
         join_status: NodeStatus = "completed"
         join_summary: str | None = "Both parallel branches completed and joined."
         join_error: str | None = None
@@ -486,6 +486,13 @@ def get_workflow_snapshot(
         workflow_stage = "research_and_estimation"
     elif w_status == "running" or run.current_step in {"writer", "proposal_draft"}:
         workflow_stage = "proposal_draft"
+    elif (
+        r_status == "completed"
+        and e_status == "completed"
+        and w_status == "waiting"
+        and run.current_step in {None, "checkpoint_1_approved", "parallel_research_and_estimation"}
+    ):
+        workflow_stage = "phase_8_completed"
     else:
         workflow_stage = run.current_step or run.status
     return WorkflowSnapshot(
