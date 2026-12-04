@@ -6,7 +6,7 @@ from collections.abc import Mapping
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
-from typing import Any
+from typing import Any, Literal
 from uuid import UUID
 
 from sqlalchemy import func, select
@@ -143,6 +143,22 @@ def calculate_embedding_cost_usd(
     return ((est_tokens / _ONE_MILLION) * rate_per_million_tokens).quantize(_COST_QUANTUM)
 
 
+def resolve_step_cost(
+    provider: str,
+    model: str,
+    usage: TokenUsage | None,
+    *,
+    estimated_cost_usd: Decimal,
+    pricing: Mapping[tuple[str, str], ModelPricing] | None = None,
+) -> tuple[Decimal, Literal["confirmed", "estimated"]]:
+    """Return confirmed token cost when usage is available, else conservative estimate."""
+    if usage is not None and (usage.input_tokens is not None or usage.output_tokens is not None):
+        table = pricing if pricing is not None else DEFAULT_MODEL_PRICING
+        if (provider, model) in table:
+            return calculate_cost_usd(provider, model, usage, pricing=table), "confirmed"
+    return max(Decimal("0"), estimated_cost_usd).quantize(_COST_QUANTUM), "estimated"
+
+
 def reserve_budget_step(
     session: Session,
     *,
@@ -152,12 +168,13 @@ def reserve_budget_step(
     idempotency_key: str,
     estimated_cost_usd: Decimal,
     budget_usd: Decimal = DEFAULT_RUN_BUDGET_USD,
+    max_steps: int | None = 40,
     lock_row: bool = True,
 ) -> tuple[RunStep, bool]:
-    """Atomically reserve budget on a RunStep under a Run row lock before a paid AI call.
+    """Atomically reserve budget and step slot on a RunStep under a Run row lock.
 
     Returns (step, already_completed). Raises BudgetExceededError if spent + reserved +
-    estimated_cost_usd would exceed budget_usd.
+    estimated_cost_usd would exceed budget_usd, or ValueError if max_steps would be exceeded.
     """
     if lock_row:
         session.execute(select(Run.id).where(Run.id == run_id).with_for_update())
@@ -171,6 +188,13 @@ def reserve_budget_step(
 
     if existing is not None and existing.status == "completed":
         return existing, True
+
+    if existing is None and max_steps is not None:
+        step_count = int(
+            session.scalar(select(func.count(RunStep.id)).where(RunStep.run_id == run_id)) or 0
+        )
+        if step_count >= max_steps:
+            raise ValueError(f"Run {run_id} exceeded maximum allowed steps ({max_steps}).")
 
     reserved = max(Decimal("0"), estimated_cost_usd).quantize(_COST_QUANTUM)
     current_total = get_run_total_cost(session, run_id)

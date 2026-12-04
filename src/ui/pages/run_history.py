@@ -49,7 +49,10 @@ def render_page() -> None:
         return
 
     runs, tenders = run_db_or_stop(
-        lambda s: (list_runs_for_user(s, created_by=auth_actor), list_tenders(s))
+        lambda s: (
+            list_runs_for_user(s, created_by=auth_actor, settings=settings),
+            list_tenders(s, actor=auth_actor, settings=settings),
+        )
     ) or ([], [])
 
     if not runs:

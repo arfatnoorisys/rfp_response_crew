@@ -15,6 +15,7 @@ from src.ui.context import (
     format_ui_error,
     get_cached_settings,
     is_database_configured,
+    require_production_auth,
     run_db_or_stop,
     try_get_pipeline,
 )
@@ -23,6 +24,7 @@ from src.ui.upload_helpers import UPLOAD_WORKFLOWS, build_upload_metadata
 st.caption("Select a document category to upload and index files with minimal required metadata.")
 
 settings = get_cached_settings()
+auth_actor = require_production_auth(settings, resource_label="Document upload")
 if not is_database_configured(settings):
     st.warning("Database is not configured (`DATABASE_URL`).", icon=":material/database:")
     st.stop()
@@ -46,7 +48,7 @@ if spec.require_associated_tender:
     tenders = run_db_or_stop(
         lambda s: [
             (str(t.id), f"{t.title} ({format_language(t.language)})", t.language)  # type: ignore[misc]
-            for t in list_tenders(s)
+            for t in list_tenders(s, actor=auth_actor, settings=settings)
         ]
     )
     if not tenders:
@@ -157,6 +159,7 @@ if submitted:
                             data=file_obj.getvalue(),
                             metadata=payload,
                             mime_type=file_obj.type,
+                            actor=auth_actor,
                         )
                         status = doc.ingestion_status
                         err = doc.processing_error

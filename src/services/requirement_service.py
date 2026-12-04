@@ -2,15 +2,19 @@
 
 from __future__ import annotations
 
+from collections.abc import Mapping
+from typing import Any
 from uuid import UUID
 
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
+from src.config import Settings
 from src.database.models.requirement import Requirement as RequirementORM
 from src.database.models.run import Run
 from src.schemas.analysis_result import TenderAnalysisResult
 from src.schemas.requirement import Requirement
+from src.services.auth_service import ADMIN_ROLES, resolve_auth_context
 
 
 def _apply_requirement_fields(row: RequirementORM, req: Requirement) -> None:
@@ -93,13 +97,27 @@ def list_runs_for_user(
     tenant_id: str | None = None,
     tender_document_id: UUID | None = None,
     limit: int = 50,
+    settings: Settings | None = None,
+    oidc_claims: Mapping[str, Any] | None = None,
 ) -> list[Run]:
-    """Return tender runs ordered newest-first, scoped to created_by/tenant_id when provided."""
+    """Return tender runs ordered newest-first, scoped by RBAC, owner, and tenant."""
+    ctx = resolve_auth_context(
+        created_by,
+        settings=settings,
+        oidc_claims=oidc_claims,
+        tenant_id=tenant_id,
+    )
+    is_admin = bool(ctx.roles & ADMIN_ROLES)
+
     stmt = select(Run)
-    if created_by:
-        stmt = stmt.where(Run.created_by == created_by)
-    if tenant_id:
+    if not is_admin:
+        if created_by:
+            stmt = stmt.where(Run.created_by == created_by)
+        if tenant_id:
+            stmt = stmt.where(Run.tenant_id == tenant_id)
+    elif tenant_id:
         stmt = stmt.where(Run.tenant_id == tenant_id)
+
     if tender_document_id is not None:
         stmt = stmt.where(Run.tender_document_id == tender_document_id)
     stmt = stmt.order_by(Run.created_at.desc()).limit(limit)
@@ -112,11 +130,21 @@ def get_run_for_user(
     *,
     created_by: str | None = None,
     tenant_id: str | None = None,
+    settings: Settings | None = None,
+    oidc_claims: Mapping[str, Any] | None = None,
 ) -> Run | None:
-    """Return a single Run if it exists and belongs to created_by/tenant_id (when scoped)."""
+    """Return a single Run if it exists and is authorized for the actor/tenant."""
     run = session.get(Run, run_id)
     if run is None:
         return None
+    ctx = resolve_auth_context(
+        created_by,
+        settings=settings,
+        oidc_claims=oidc_claims,
+        tenant_id=tenant_id,
+    )
+    if ctx.roles & ADMIN_ROLES:
+        return run
     if tenant_id and run.tenant_id and run.tenant_id != tenant_id:
         return None
     if created_by and run.created_by and run.created_by != created_by:

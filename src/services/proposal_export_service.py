@@ -750,5 +750,6 @@ def get_authorized_export_bytes(
     if row.export_status != "completed":
         raise ProposalExportError(f"Export {export_id} is not completed.")
 
-    data = storage.download_bytes(row.storage_key)
+    max_bytes = (settings.max_upload_size_mb if settings is not None else 50) * 1024 * 1024
+    data = storage.download_bytes(row.storage_key, max_bytes=max_bytes)
     return _to_export_record(row), data

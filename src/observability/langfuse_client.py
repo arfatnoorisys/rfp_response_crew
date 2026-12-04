@@ -59,6 +59,7 @@ _SAFE_METADATA_KEYS = frozenset(
         "export_status",
         "file_size_bytes",
         "reused_export",
+        "cost_status",
     }
 )
 
