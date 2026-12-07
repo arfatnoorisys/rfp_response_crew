@@ -122,7 +122,7 @@ def render_requirements_section(
     approval: Approval | None,
 ) -> None:
     """Render unified Requirements Analysis & Checkpoint 1 Review experience."""
-    st.subheader("Step 2 of 7: Review Tender Requirements")
+    st.subheader("Step 2 of 6: Review Tender Requirements")
     st.caption(
         "Check the requirements extracted from the tender. Correct classifications, review "
         "source pages and approve the matrix before research and estimation begin."

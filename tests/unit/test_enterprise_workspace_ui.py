@@ -21,8 +21,12 @@ from src.schemas.compliance import (
     RequirementReview,
 )
 from src.ui.components.action_panel import resolve_next_action
-from src.ui.components.workflow_progress import build_seven_stage_progress
-from src.ui.context import has_admin_or_evaluator_access
+from src.ui.components.workflow_progress import build_six_stage_progress
+from src.ui.context import (
+    get_dev_signed_in_actor,
+    has_admin_or_evaluator_access,
+    verify_dev_credentials,
+)
 from src.ui.sections.compliance_section import summarize_compliance
 from src.ui.sections.requirements_section import filter_requirements, summarize_requirements
 
@@ -82,16 +86,18 @@ def _make_snapshot(
     )
 
 
-def test_seven_stage_progress_tracks_all_workflow_states() -> None:
-    """7-stage business stepper accurately reflects Checkpoint 1, Draft, CP2, and Export."""
+def test_six_stage_progress_tracks_all_workflow_states() -> None:
+    """6-stage business stepper accurately reflects Checkpoint 1, Draft, and CP2 + Delivery."""
     cp1_snap = _make_snapshot(
         run_status="awaiting_approval",
         current_step="checkpoint_1_pending",
         is_cp1=True,
         node_overrides={"requirements_analyst": "completed", "human_checkpoint_1": "paused"},
     )
-    prog1 = build_seven_stage_progress(cp1_snap)
+    prog1 = build_six_stage_progress(cp1_snap)
+    assert len(prog1.stages) == 6
     assert prog1.completed_stages == 1
+    assert prog1.total_stages == 6
     assert prog1.overall_status_label == "Awaiting Your Approval"
     assert prog1.stages[0].state == "completed"
     assert prog1.stages[1].state == "current"
@@ -111,9 +117,12 @@ def test_seven_stage_progress_tracks_all_workflow_states() -> None:
             "checkpoint_2": "completed",
         },
     )
-    prog_done = build_seven_stage_progress(exported_snap)
-    assert prog_done.completed_stages == 7
+    prog_done = build_six_stage_progress(exported_snap)
+    assert prog_done.completed_stages == 6
+    assert prog_done.total_stages == 6
     assert prog_done.overall_status_label == "Proposal Ready"
+    assert prog_done.stages[5].title == "Final Approval & Document Delivery"
+    assert prog_done.stages[5].sub_items == (("Approval", "Approved"), ("Document", "Ready"))
     assert all(s.state == "completed" for s in prog_done.stages)
 
 
@@ -305,3 +314,174 @@ def test_workspace_dashboard_renders_cleanly_without_db() -> None:
         at = AppTest.from_file(dash_path, default_timeout=10).run()
     assert not at.exception
     assert any("Database is not configured" in w.value for w in at.warning)
+
+
+def test_exported_proposal_overrides_stale_checkpoint_2_pause() -> None:
+    """When proposal_exported is recorded, Final Approval and Next Action stay consistent."""
+    stale_exported = _make_snapshot(
+        run_status="completed",
+        current_step="proposal_exported",
+        is_cp2=True,
+        node_overrides={
+            "requirements_analyst": "completed",
+            "human_checkpoint_1": "completed",
+            "researcher": "completed",
+            "estimator": "completed",
+            "join_research_and_estimation": "completed",
+            "writer": "completed",
+            "compliance_reviewer": "completed",
+            "checkpoint_2": "paused",
+        },
+    )
+    prog = build_six_stage_progress(stale_exported)
+    assert prog.overall_status_label == "Proposal Ready"
+    assert prog.completed_stages == 6
+    assert prog.total_stages == 6
+    assert prog.stages[5].title == "Final Approval & Document Delivery"
+    assert prog.stages[5].state == "completed"
+    assert prog.stages[5].sub_items == (("Approval", "Approved"), ("Document", "Ready"))
+    assert prog.current_stage_label == "Complete"
+
+    action = resolve_next_action(stale_exported)
+    assert action is not None
+    assert action.severity == "success"
+    assert action.button_label == "Go to DOCX Download"
+
+
+def test_all_workflow_status_render_states() -> None:
+    """Verify running, failed, rejected, and export-pending states map cleanly."""
+    running = build_six_stage_progress(
+        _make_snapshot(
+            run_status="running",
+            current_step="writer",
+            node_overrides={
+                "requirements_analyst": "completed",
+                "human_checkpoint_1": "completed",
+                "researcher": "completed",
+                "estimator": "completed",
+                "writer": "running",
+            },
+        )
+    )
+    assert running.overall_status_label == "In Progress"
+    assert running.current_stage_label == "Proposal Draft"
+    assert running.stages[2].sub_items == (
+        ("Researcher", "Completed"),
+        ("Estimator", "Completed"),
+    )
+
+    failed = build_six_stage_progress(
+        _make_snapshot(
+            run_status="failed",
+            current_step="writer_failed",
+            node_overrides={
+                "requirements_analyst": "completed",
+                "human_checkpoint_1": "completed",
+                "researcher": "completed",
+                "estimator": "completed",
+                "writer": "failed",
+            },
+        )
+    )
+    assert failed.overall_status_label == "Needs Attention"
+    assert failed.stages[3].state == "failed"
+
+    export_pending = build_six_stage_progress(
+        _make_snapshot(
+            run_status="running",
+            current_step="checkpoint_2_approved",
+            node_overrides={
+                "requirements_analyst": "completed",
+                "human_checkpoint_1": "completed",
+                "researcher": "completed",
+                "estimator": "completed",
+                "writer": "completed",
+                "compliance_reviewer": "completed",
+                "checkpoint_2": "completed",
+            },
+        )
+    )
+    assert export_pending.stages[5].state == "current"
+    assert export_pending.stages[5].sub_items == (
+        ("Approval", "Approved"),
+        ("Document", "Generation pending"),
+    )
+    assert export_pending.current_stage_label == "Final Approval & Document Delivery"
+    assert export_pending.overall_status_label == "In Progress"
+    export_action = resolve_next_action(
+        _make_snapshot(run_status="running", current_step="checkpoint_2_approved")
+    )
+    assert export_action is not None
+    assert export_action.target_section == "checkpoint_2_export"
+
+    rejected_cp2 = build_six_stage_progress(
+        _make_snapshot(
+            run_status="rejected",
+            current_step="checkpoint_2_rejected",
+            node_overrides={
+                "requirements_analyst": "completed",
+                "human_checkpoint_1": "completed",
+                "researcher": "completed",
+                "estimator": "completed",
+                "writer": "completed",
+                "compliance_reviewer": "completed",
+                "checkpoint_2": "failed",
+            },
+        )
+    )
+    assert rejected_cp2.overall_status_label == "Rejected"
+    assert rejected_cp2.stages[5].state == "rejected"
+    assert rejected_cp2.stages[5].sub_items == (("Approval", "Rejected"), ("Document", "Blocked"))
+
+
+def test_dev_password_sign_in_respects_env_and_production_guard() -> None:
+    """Dev .env sign-in works in development mode and is disabled in production."""
+    dev_settings = Settings(
+        _env_file=None,
+        app_env="development",
+        admin_users="admin@noorisys.com",
+        dev_auth_email="admin@noorisys.com",
+        dev_auth_password="test-dev-password",
+    )
+    assert verify_dev_credentials("Admin@noorisys.com", "test-dev-password", dev_settings) is True
+    assert verify_dev_credentials("admin@noorisys.com", "wrong-pass", dev_settings) is False
+
+    prod_settings = Settings(
+        _env_file=None,
+        app_env="production",
+        admin_users="admin@noorisys.com",
+        dev_auth_email="admin@noorisys.com",
+        dev_auth_password="test-dev-password",
+    )
+    assert verify_dev_credentials("admin@noorisys.com", "test-dev-password", prod_settings) is False
+
+    with (
+        patch("src.ui.context.st.session_state", {"dev_signed_in_actor": "admin@noorisys.com"}),
+        patch("src.ui.context.st.user", SimpleNamespace(is_logged_in=None)),
+    ):
+        assert get_dev_signed_in_actor(dev_settings) == "admin@noorisys.com"
+        assert has_admin_or_evaluator_access(dev_settings) is True
+        assert get_dev_signed_in_actor(prod_settings) is None
+
+
+def test_diagnostics_page_renders_for_authorized_admin_without_db() -> None:
+    """System Diagnostics renders AI configuration cleanly for authorized admins."""
+    dev_settings = Settings(
+        _env_file=None,
+        app_env="development",
+        database_url=None,
+        admin_users="admin@noorisys.com",
+        dev_auth_email="admin@noorisys.com",
+        dev_auth_password="test-dev-password",
+    )
+    diag_path = _PAGES_DIR / "diagnostics.py"
+    at = AppTest.from_file(diag_path, default_timeout=10)
+    at.session_state["dev_signed_in_actor"] = "admin@noorisys.com"
+    with (
+        patch("src.ui.context.get_cached_settings", return_value=dev_settings),
+        patch("src.ui.context.is_database_configured", return_value=False),
+        patch("src.ui.context.st.user", SimpleNamespace(is_logged_in=None)),
+    ):
+        at.run()
+    assert not at.exception
+    assert any("Primary model:" in c.value for c in at.caption)

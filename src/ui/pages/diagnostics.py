@@ -5,6 +5,7 @@ from __future__ import annotations
 import streamlit as st
 
 from src.main import get_app_status
+from src.providers.gemini import DEFAULT_GEMINI_MODEL
 from src.services.auth_service import BENCHMARK_ROLES
 from src.services.requirement_service import list_runs_for_user
 from src.ui.context import (
@@ -44,7 +45,7 @@ if storage_err:
 with st.container(border=True):
     st.subheader("AI & budget configuration")
     st.caption(
-        f"Primary model: `{settings.gemini_model}` · "
+        f"Primary model: `{DEFAULT_GEMINI_MODEL}` · "
         f"Embedding model: `{settings.embedding_model}` ({settings.embedding_dimensions} dims) · "
         f"Max AI budget per run: `$3.00`"
     )

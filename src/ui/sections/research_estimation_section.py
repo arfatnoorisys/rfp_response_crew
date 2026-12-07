@@ -37,7 +37,7 @@ def render_research_estimation_section(
     snapshot: WorkflowSnapshot,
 ) -> None:
     """Render Step 3: Research and Estimation with two clear business panels."""
-    st.subheader("Step 3 of 7: Research and Estimation")
+    st.subheader("Step 3 of 6: Research and Estimation")
     st.caption(
         "Review past-project evidence retrieved from the Noorisys library alongside "
         "deterministic effort and pricing calculations."

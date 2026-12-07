@@ -12,6 +12,7 @@ from src.database.models.run import Run
 from src.observability.langfuse_client import get_langfuse_client
 from src.providers.router import ProviderRouter
 from src.schemas.proposal import ProposalDraft
+from src.ui.components.cards import render_info_card
 from src.ui.context import format_language, format_ui_error
 
 
@@ -56,7 +57,7 @@ def render_proposal_section(
     snapshot: WorkflowSnapshot,
 ) -> None:
     """Render Step 4: 9-section Proposal Draft review interface."""
-    st.subheader("Step 4 of 7: Proposal Draft")
+    st.subheader("Step 4 of 6: Proposal Draft")
     st.caption(
         "Review all nine sections of the generated proposal draft. Draft content is not "
         "approved for client issue until it passes Compliance Review and Final Approval."
@@ -116,13 +117,14 @@ def render_proposal_section(
             st.badge(f"Version v{draft.version}", color="blue")
             st.badge(format_language(draft.language), color="gray")
 
-        with st.grid(4, min_column_width=140):
-            st.metric(
-                "Draft status", draft.generation_status.replace("_", " ").capitalize(), border=True
+        with st.grid(4, min_column_width=175, gap="small"):
+            render_info_card(
+                "Draft status",
+                draft.generation_status.replace("_", " ").capitalize(),
             )
-            st.metric("Sections", len(draft.sections), border=True)
-            st.metric("Missing information", len(draft.missing_information), border=True)
-            st.metric("Unsupported claims", len(draft.unsupported_claims), border=True)
+            render_info_card("Sections", str(len(draft.sections)))
+            render_info_card("Missing information", str(len(draft.missing_information)))
+            render_info_card("Unsupported claims", str(len(draft.unsupported_claims)))
 
         if draft.unsupported_claims:
             with st.expander(

@@ -65,7 +65,7 @@ _UI_SECTION_LABELS: dict[str, str] = {
     "research_estimation": "2. Research & Estimation",
     "proposal_draft": "3. Proposal Draft",
     "compliance_review": "4. Compliance Review",
-    "checkpoint_2_export": "5. Final Approval & DOCX",
+    "checkpoint_2_export": "5. Final Approval & Delivery",
 }
 
 
@@ -324,7 +324,12 @@ def render_page() -> None:
         st.query_params["section"] = normalized
         st.rerun()
 
-    render_next_action_panel(wf_snapshot, on_navigate=_navigate_to_section)
+    current_active = _normalize_ui_section(str(st.session_state.get(nav_key, default_section)))
+    render_next_action_panel(
+        wf_snapshot,
+        on_navigate=_navigate_to_section,
+        current_section=current_active,
+    )
 
     # 3. Guided section navigation
     active_section = st.segmented_control(

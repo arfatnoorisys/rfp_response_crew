@@ -10,6 +10,7 @@ from src.main import get_app_status
 from src.ui.context import (
     get_cached_settings,
     has_admin_or_evaluator_access,
+    render_dev_auth_sidebar,
     require_production_auth,
 )
 
@@ -127,6 +128,7 @@ def render_app() -> None:
     page = st.navigation(pages, position="sidebar")
 
     st.sidebar.caption(f"{status.app_name} · v{status.version}")
+    render_dev_auth_sidebar(settings)
     require_production_auth(settings, resource_label=status.app_name)
     st.title(page.title, icon=page.icon)
     page.run()

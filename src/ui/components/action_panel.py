@@ -40,18 +40,6 @@ def resolve_next_action(snapshot: WorkflowSnapshot) -> NextAction | None:
             target_section=None,
         )
 
-    if snapshot.is_paused_at_checkpoint_2 or step == "checkpoint_2_pending":
-        return NextAction(
-            severity="warning",
-            title="Your action required: Final proposal approval",
-            description=(
-                "Review the 9-section proposal, compliance coverage, and commercial figures, "
-                "then approve to generate the final Word document."
-            ),
-            button_label="Review & Approve Final Proposal",
-            target_section="checkpoint_2_export",
-        )
-
     if step == "proposal_exported":
         return NextAction(
             severity="success",
@@ -60,6 +48,30 @@ def resolve_next_action(snapshot: WorkflowSnapshot) -> NextAction | None:
                 "The proposal has been approved and exported as a formatted Word (.docx) document."
             ),
             button_label="Go to DOCX Download",
+            target_section="checkpoint_2_export",
+        )
+
+    if step == "checkpoint_2_approved":
+        return NextAction(
+            severity="info",
+            title="Next step: Generate Word (.docx) export",
+            description=(
+                "Final approval is recorded. Open Final Approval & Document Delivery to generate "
+                "and download the deliverable."
+            ),
+            button_label="Open Final Approval & Delivery",
+            target_section="checkpoint_2_export",
+        )
+
+    if snapshot.is_paused_at_checkpoint_2 or step == "checkpoint_2_pending":
+        return NextAction(
+            severity="warning",
+            title="Your action required: Final proposal approval",
+            description=(
+                "Review the proposal, compliance coverage, and commercial figures before approving "
+                "the final document."
+            ),
+            button_label="Review & Approve Final Proposal",
             target_section="checkpoint_2_export",
         )
 
@@ -163,10 +175,20 @@ def render_next_action_panel(
     snapshot: WorkflowSnapshot,
     *,
     on_navigate: Callable[[str], None],
+    current_section: str | None = None,
 ) -> None:
     """Render one prominent next-action panel when an action is needed."""
     action = resolve_next_action(snapshot)
     if action is None:
+        return
+
+    # Avoid repeating an identical instruction when already viewing the target section.
+    already_in_target = (
+        current_section is not None
+        and action.target_section is not None
+        and current_section == action.target_section
+    )
+    if already_in_target and action.severity in {"info", "success"}:
         return
 
     render_alert = {
@@ -182,12 +204,13 @@ def render_next_action_panel(
         "success": ":material/check_circle:",
     }
 
+    show_button = bool(action.button_label and action.target_section and not already_in_target)
     with st.container(border=True):
-        c_msg, c_btn = st.columns([4, 1.5], vertical_alignment="center")
-        with c_msg:
-            render_alert(action.description, title=action.title, icon=icon_map[action.severity])
-        with c_btn:
-            if action.button_label and action.target_section:
+        if show_button and action.button_label and action.target_section:
+            c_msg, c_btn = st.columns([4, 1.5], vertical_alignment="center")
+            with c_msg:
+                render_alert(action.description, title=action.title, icon=icon_map[action.severity])
+            with c_btn:
                 if st.button(
                     action.button_label,
                     type="primary",
@@ -195,3 +218,5 @@ def render_next_action_panel(
                     width="stretch",
                 ):
                     on_navigate(action.target_section)
+        else:
+            render_alert(action.description, title=action.title, icon=icon_map[action.severity])
