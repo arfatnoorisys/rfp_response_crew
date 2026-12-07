@@ -134,7 +134,10 @@ def build_writer_input(
             f"Unsupported tender language '{run.language}'. Only 'en' and 'fr' are supported."
         )
 
-    if run.parallel_execution_status != "completed":
+    if run.parallel_execution_status in {"failed", "partial_completed"} or (
+        run.parallel_execution_status != "completed"
+        and (run.research_status != "completed" or run.estimation_status != "completed")
+    ):
         raise ProposalPrerequisiteError(
             f"Parallel join has not completed for run {run_id} "
             f"(parallel_execution_status='{run.parallel_execution_status}')."
@@ -148,6 +151,8 @@ def build_writer_input(
             f"Estimator has not completed successfully "
             f"(estimation_status='{run.estimation_status}')."
         )
+    if run.parallel_execution_status != "completed":
+        run.parallel_execution_status = "completed"
 
     research = load_research_result(session, run_id)
     if research is None:

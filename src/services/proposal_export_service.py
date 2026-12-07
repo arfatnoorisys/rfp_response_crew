@@ -195,23 +195,53 @@ def _extract_prose(content: str) -> str:
     return "\n".join(kept_lines).strip()
 
 
-def _replace_placeholders_in_paragraph(paragraph: Any, replacements: dict[str, str]) -> None:
-    """Replace {{KEY}} tokens in a paragraph even if Word split them across XML runs."""
+def _run_has_word_field(run: Any) -> bool:
+    """Return True when an XML run contains Word field elements (e.g. PAGE, NUMPAGES)."""
+    el = run._r
+    return any(
+        child.tag.endswith("}fldChar") or child.tag.endswith("}instrText") for child in el.iter()
+    )
+
+
+def _replace_placeholders_in_paragraph(paragraph: Any, replacements: dict[str, str]) -> bool:
+    """Replace {{KEY}} tokens while preserving Word fields and return True if cleared empty."""
     text = paragraph.text
     if "{{" not in text:
-        return
-    updated = text
-    for token, value in replacements.items():
-        if token in updated:
-            updated = updated.replace(token, value)
-    if updated == text:
-        return
-    if paragraph.runs:
-        paragraph.runs[0].text = updated
-        for run in paragraph.runs[1:]:
-            run.text = ""
-    else:
-        paragraph.text = updated
+        return False
+
+    cleared_to_empty = False
+    # Pass 1: replace intact {{TOKEN}} occurrences inside individual runs so tabs and
+    # adjacent Word field runs (PAGE / NUMPAGES) remain completely untouched.
+    for run in paragraph.runs:
+        if _run_has_word_field(run) or "{{" not in run.text:
+            continue
+        r_updated = run.text
+        for token, value in replacements.items():
+            if token in r_updated:
+                r_updated = r_updated.replace(token, value)
+                if not value.strip():
+                    cleared_to_empty = True
+        if r_updated != run.text:
+            run.text = r_updated
+
+    if "{{" not in paragraph.text:
+        return cleared_to_empty
+
+    # Pass 2: fallback when Word split a {{TOKEN}} across multiple text runs.
+    non_field_runs = [r for r in paragraph.runs if not _run_has_word_field(r)]
+    if non_field_runs:
+        combined = "".join(r.text for r in non_field_runs)
+        updated = combined
+        for token, value in replacements.items():
+            if token in updated:
+                updated = updated.replace(token, value)
+                if not value.strip():
+                    cleared_to_empty = True
+        if updated != combined:
+            non_field_runs[0].text = updated
+            for extra in non_field_runs[1:]:
+                extra.text = ""
+    return cleared_to_empty
 
 
 def _remove_paragraph(paragraph: Any) -> None:
@@ -219,6 +249,69 @@ def _remove_paragraph(paragraph: Any) -> None:
     parent = p_el.getparent()
     if parent is not None:
         parent.remove(p_el)
+
+
+def _remove_table(table: Any) -> None:
+    tbl_el = table._tbl
+    parent = tbl_el.getparent()
+    if parent is not None:
+        parent.remove(tbl_el)
+
+
+def _cleanup_template_artifacts(doc: DocxDocument) -> None:
+    """Remove leftover template instruction boxes, diagram placeholders, and empty sub-headings."""
+    for table in list(doc.tables):
+        if len(table.rows) == 1 and len(table.columns) == 1:
+            cell_text = table.rows[0].cells[0].text.strip()
+            lower = cell_text.lower()
+            if (
+                ("placeholder" in lower and cell_text.startswith("["))
+                or lower.startswith("section purpose:")
+                or lower.startswith("objectif de la section")
+            ):
+                _remove_table(table)
+
+    for p in list(doc.paragraphs):
+        stripped = p.text.strip()
+        if stripped.lower().startswith("required coverage:"):
+            _remove_paragraph(p)
+
+    # Remove empty Heading 2 / Heading 3 sub-sections that have no body content or table before
+    # the next heading or end of document.
+    body = doc.element.body
+    children = list(body)
+    p_by_el = {p._element: p for p in doc.paragraphs}
+
+    def _is_heading_style(p_obj: Any, level_prefix: str = "Heading ") -> bool:
+        name = getattr(getattr(p_obj, "style", None), "name", "") or ""
+        return name.startswith(level_prefix)
+
+    to_remove: list[Any] = []
+    for idx, child in enumerate(children):
+        p_obj = p_by_el.get(child)
+        if p_obj is None:
+            continue
+        style_name = getattr(getattr(p_obj, "style", None), "name", "") or ""
+        if style_name not in {"Heading 2", "Heading 3"}:
+            continue
+        has_content = False
+        for nxt in children[idx + 1 :]:
+            if nxt.tag.endswith("}tbl"):
+                has_content = True
+                break
+            nxt_p = p_by_el.get(nxt)
+            if nxt_p is None:
+                continue
+            if _is_heading_style(nxt_p):
+                break
+            if nxt_p.text.strip():
+                has_content = True
+                break
+        if not has_content:
+            to_remove.append(p_obj)
+
+    for p_obj in to_remove:
+        _remove_paragraph(p_obj)
 
 
 def _populate_template_table_rows(
@@ -410,13 +503,14 @@ def _populate_placeholder_template(
             if _populate_template_table_rows(table, role_rows, "{{COST_ROLE_NAME}}"):
                 continue
 
-    # 2. Replace scalar placeholders in body paragraphs, removing cleared placeholder-only lines
+    # 2. Replace scalar placeholders in body paragraphs, removing cleared/orphaned lines
     for p in list(doc.paragraphs):
         raw = p.text
         if "{{" not in raw:
             continue
-        _replace_placeholders_in_paragraph(p, replacements)
-        if not p.text.strip():
+        had_empty_replacement = _replace_placeholders_in_paragraph(p, replacements)
+        stripped = p.text.strip()
+        if not stripped or (had_empty_replacement and stripped.endswith(":")):
             _remove_paragraph(p)
 
     # 3. Replace scalar placeholders in all remaining table cells & headers/footers
@@ -441,6 +535,8 @@ def _populate_placeholder_template(
                         for cell in row.cells:
                             for p in cell.paragraphs:
                                 _replace_placeholders_in_paragraph(p, replacements)
+
+    _cleanup_template_artifacts(doc)
 
 
 def _add_table(doc: DocxDocument, headers: list[str], rows: list[list[str]]) -> None:

@@ -145,7 +145,7 @@ def render_page() -> None:
     elif settings.app_env == "development":
         effective_actor = st.text_input(
             "Reviewer identity (development mode)",
-            value="arfat.noorisy@gmail.com",
+            value="arfat.noorisys@gmail.com",
             key="ws_dev_actor",
         ).strip()
     else:
