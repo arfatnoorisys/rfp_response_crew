@@ -20,6 +20,7 @@ from src.services.proposal_export_service import (
     get_authorized_export_bytes,
 )
 from src.storage.s3 import S3Storage
+from src.ui.components.cards import render_info_card
 from src.ui.context import format_language, format_ui_error, run_db_or_stop
 from src.ui.sections.compliance_section import summarize_compliance
 
@@ -56,24 +57,37 @@ def render_final_approval_section(
     # Step 7: Proposal Ready completion card when DOCX is generated and stored
     if completed_exports and cp2_approval is not None and cp2_approval.decision == "approved":
         latest_exp = completed_exports[0]
+        generated_str = (
+            latest_exp.created_at.strftime("%d/%m/%Y %H:%M UTC")
+            if getattr(latest_exp, "created_at", None)
+            else "Completed"
+        )
         with st.container(border=True):
             st.success(
                 f"Your approved proposal for **{tender_name}** is ready to download.",
                 title="Proposal Ready",
                 icon=":material/task_alt:",
             )
-            with st.grid(4, min_column_width=150):
-                st.metric("Tender", tender_name, border=True)
-                st.metric("Language", format_language(draft.language), border=True)
-                st.metric("File name", latest_exp.filename, border=True)
-                st.metric(
-                    "Generated",
-                    latest_exp.created_at.strftime("%d/%m/%Y %H:%M")
-                    if getattr(latest_exp, "created_at", None)
-                    else "Completed",
-                    border=True,
+            with st.grid(2, min_column_width=260, gap="small"):
+                render_info_card(
+                    "Tender",
+                    tender_name,
+                    secondary=f"{short_ref} · Draft v{draft.version}",
                 )
-            st.caption(f"Reference: {short_ref} · Draft v{draft.version}")
+                render_info_card(
+                    "Language",
+                    format_language(draft.language),
+                )
+                render_info_card(
+                    "File name",
+                    latest_exp.filename,
+                    help_text=latest_exp.filename,
+                )
+                render_info_card(
+                    "Export status",
+                    "Completed",
+                    secondary=f"Generated: {generated_str}",
+                )
 
             dl_cache_key = f"ws_export_bytes_{latest_exp.export_id}"
             if dl_cache_key not in st.session_state:
@@ -110,25 +124,24 @@ def render_final_approval_section(
                 )
 
     # Pre-approval summary metrics
+    compliance_label = review.overall_status.replace("_", " ").capitalize()
+    unresolved_count = counts.not_met + counts.needs_clarification
+    commercial_total = f"${estimate_res.total_cost_usd:,.2f}" if estimate_res else "—"
     with st.container(border=True):
         st.markdown("#### Final Review Summary")
-        with st.grid(4, min_column_width=150):
-            st.metric("Proposal version", f"v{draft.version}", border=True)
-            st.metric(
-                "Compliance",
-                review.overall_status.replace("_", " ").capitalize(),
-                border=True,
-            )
-            st.metric(
+        with st.grid(4, min_column_width=185, gap="small"):
+            render_info_card("Proposal version", f"v{draft.version}")
+            render_info_card("Compliance", compliance_label)
+            render_info_card(
                 "Unresolved gaps",
-                counts.not_met + counts.needs_clarification,
-                border=True,
+                str(unresolved_count),
+                secondary=(
+                    f"Critical gaps: {len(review.critical_gaps)}"
+                    if review.critical_gaps
+                    else "No critical gaps"
+                ),
             )
-            st.metric(
-                "Commercial total (USD)",
-                f"${estimate_res.total_cost_usd:,.2f}" if estimate_res else "—",
-                border=True,
-            )
+            render_info_card("Commercial total (USD)", commercial_total)
 
         if counts.unsupported_claims > 0 or review.critical_gaps:
             st.warning(
@@ -155,7 +168,12 @@ def render_final_approval_section(
         cp2_approval is not None and cp2_approval.is_active and cp2_approval.decision == "approved"
     )
 
-    if eligible_for_decision and snapshot.run_status != "rejected" and not already_approved:
+    if (
+        eligible_for_decision
+        and snapshot.run_status != "rejected"
+        and not already_approved
+        and not completed_exports
+    ):
         with st.container(border=True):
             st.markdown("#### Final Approval Decision")
             with st.form(f"ws_cp2_decision_form_{run.id}_{draft.version}", enter_to_submit=False):

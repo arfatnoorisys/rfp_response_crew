@@ -305,3 +305,116 @@ def test_workspace_dashboard_renders_cleanly_without_db() -> None:
         at = AppTest.from_file(dash_path, default_timeout=10).run()
     assert not at.exception
     assert any("Database is not configured" in w.value for w in at.warning)
+
+
+def test_exported_proposal_overrides_stale_checkpoint_2_pause() -> None:
+    """When proposal_exported is recorded, Final Approval and Next Action stay consistent."""
+    stale_exported = _make_snapshot(
+        run_status="completed",
+        current_step="proposal_exported",
+        is_cp2=True,
+        node_overrides={
+            "requirements_analyst": "completed",
+            "human_checkpoint_1": "completed",
+            "researcher": "completed",
+            "estimator": "completed",
+            "join_research_and_estimation": "completed",
+            "writer": "completed",
+            "compliance_reviewer": "completed",
+            "checkpoint_2": "paused",
+        },
+    )
+    prog = build_seven_stage_progress(stale_exported)
+    assert prog.overall_status_label == "Proposal Ready"
+    assert prog.completed_stages == 7
+    assert prog.stages[5].title == "Final Approval"
+    assert prog.stages[5].state == "completed"
+    assert prog.stages[6].title == "DOCX Export"
+    assert prog.stages[6].state == "completed"
+    assert prog.current_stage_label == "Complete"
+
+    action = resolve_next_action(stale_exported)
+    assert action is not None
+    assert action.severity == "success"
+    assert action.button_label == "Go to DOCX Download"
+
+
+def test_all_workflow_status_render_states() -> None:
+    """Verify running, failed, rejected, and export-pending states map cleanly."""
+    running = build_seven_stage_progress(
+        _make_snapshot(
+            run_status="running",
+            current_step="writer",
+            node_overrides={
+                "requirements_analyst": "completed",
+                "human_checkpoint_1": "completed",
+                "researcher": "completed",
+                "estimator": "completed",
+                "writer": "running",
+            },
+        )
+    )
+    assert running.overall_status_label == "In Progress"
+    assert running.current_stage_label == "Proposal Draft"
+    assert running.stages[2].sub_items == (
+        ("Researcher", "Completed"),
+        ("Estimator", "Completed"),
+    )
+
+    failed = build_seven_stage_progress(
+        _make_snapshot(
+            run_status="failed",
+            current_step="writer_failed",
+            node_overrides={
+                "requirements_analyst": "completed",
+                "human_checkpoint_1": "completed",
+                "researcher": "completed",
+                "estimator": "completed",
+                "writer": "failed",
+            },
+        )
+    )
+    assert failed.overall_status_label == "Needs Attention"
+    assert failed.stages[3].state == "failed"
+
+    export_pending = build_seven_stage_progress(
+        _make_snapshot(
+            run_status="running",
+            current_step="checkpoint_2_approved",
+            node_overrides={
+                "requirements_analyst": "completed",
+                "human_checkpoint_1": "completed",
+                "researcher": "completed",
+                "estimator": "completed",
+                "writer": "completed",
+                "compliance_reviewer": "completed",
+                "checkpoint_2": "completed",
+            },
+        )
+    )
+    assert export_pending.stages[5].state == "completed"
+    assert export_pending.stages[6].state == "current"
+    assert export_pending.current_stage_label == "DOCX Export"
+    export_action = resolve_next_action(
+        _make_snapshot(run_status="running", current_step="checkpoint_2_approved")
+    )
+    assert export_action is not None
+    assert export_action.target_section == "checkpoint_2_export"
+
+    rejected_cp2 = build_seven_stage_progress(
+        _make_snapshot(
+            run_status="rejected",
+            current_step="checkpoint_2_rejected",
+            node_overrides={
+                "requirements_analyst": "completed",
+                "human_checkpoint_1": "completed",
+                "researcher": "completed",
+                "estimator": "completed",
+                "writer": "completed",
+                "compliance_reviewer": "completed",
+                "checkpoint_2": "failed",
+            },
+        )
+    )
+    assert rejected_cp2.overall_status_label == "Rejected"
+    assert rejected_cp2.stages[5].state == "rejected"

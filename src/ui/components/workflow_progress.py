@@ -9,6 +9,7 @@ from typing import Literal
 import streamlit as st
 
 from src.agents.supervisor import NodeStatus, WorkflowSnapshot
+from src.ui.components.cards import render_info_card
 from src.ui.context import format_language
 
 StageState = Literal["completed", "current", "waiting", "failed", "rejected"]
@@ -93,9 +94,30 @@ def build_seven_stage_progress(snapshot: WorkflowSnapshot) -> WorkspaceProgress:
 
     # 2. Requirements Approval (Checkpoint 1)
     cp1_node = nodes["human_checkpoint_1"]
+    post_cp1_steps = {
+        "checkpoint_1_approved",
+        "parallel_research_and_estimation",
+        "research_and_estimation",
+        "phase_8_completed",
+        "writer",
+        "proposal_draft",
+        "phase_9_completed",
+        "compliance_reviewer",
+        "writer_correction_required",
+        "checkpoint_2_pending",
+        "checkpoint_2_approved",
+        "checkpoint_2_rejected",
+        "proposal_exported",
+    }
     if snapshot.run_status == "rejected" and step in {"checkpoint_1_rejected", ""}:
         s2: StageState = "rejected"
-    elif snapshot.is_paused_at_checkpoint_1 or snapshot.run_status == "awaiting_approval":
+    elif cp1_node.status == "completed" or step in post_cp1_steps:
+        s2 = "completed"
+    elif (
+        snapshot.is_paused_at_checkpoint_1
+        or snapshot.run_status == "awaiting_approval"
+        or step == "checkpoint_1_pending"
+    ):
         s2 = "current"
     else:
         s2 = _map_node_state(cp1_node.status)
@@ -170,14 +192,14 @@ def build_seven_stage_progress(snapshot: WorkflowSnapshot) -> WorkspaceProgress:
     else:
         s5 = "waiting"
 
-    # 6. Final Approval (Checkpoint 2)
+    # 6. Final Approval (Checkpoint 2) — check completed/exported before stale paused flag
     cp2_stat = nodes["checkpoint_2"].status
     if step == "checkpoint_2_rejected":
         s6: StageState = "rejected"
-    elif snapshot.is_paused_at_checkpoint_2 or step == "checkpoint_2_pending":
-        s6 = "current"
     elif cp2_stat == "completed" or step in {"checkpoint_2_approved", "proposal_exported"}:
         s6 = "completed"
+    elif snapshot.is_paused_at_checkpoint_2 or step == "checkpoint_2_pending":
+        s6 = "current"
     else:
         s6 = "waiting"
 
@@ -213,11 +235,14 @@ def build_seven_stage_progress(snapshot: WorkflowSnapshot) -> WorkspaceProgress:
 
     if step == "proposal_exported":
         overall_label, overall_color = "Proposal Ready", "green"
-    elif snapshot.run_status == "rejected" or step == "checkpoint_2_rejected":
+    elif snapshot.run_status == "rejected" or step in {
+        "checkpoint_1_rejected",
+        "checkpoint_2_rejected",
+    }:
         overall_label, overall_color = "Rejected", "orange"
     elif snapshot.run_status == "failed" or any(stg.state == "failed" for stg in stages):
         overall_label, overall_color = "Needs Attention", "red"
-    elif snapshot.is_paused_at_checkpoint_1 or snapshot.is_paused_at_checkpoint_2:
+    elif s2 == "current" or s6 == "current":
         overall_label, overall_color = "Awaiting Your Approval", "orange"
     else:
         overall_label, overall_color = "In Progress", "blue"
@@ -235,15 +260,16 @@ def build_seven_stage_progress(snapshot: WorkflowSnapshot) -> WorkspaceProgress:
     )
 
 
-def _format_updated(dt: datetime | None) -> str:
+def _format_updated_parts(dt: datetime | None) -> tuple[str, str | None]:
     if dt is None:
-        return "—"
-    return dt.strftime("%d/%m/%Y %H:%M")
+        return "—", None
+    return dt.strftime("%d/%m/%Y"), dt.strftime("%H:%M UTC")
 
 
 def render_status_and_progress(snapshot: WorkflowSnapshot) -> WorkspaceProgress:
     """Render the business-friendly status summary card and 7-stage responsive stepper."""
     progress = build_seven_stage_progress(snapshot)
+    updated_date, updated_time = _format_updated_parts(snapshot.last_updated_at)
 
     with st.container(border=True):
         top_left, top_right = st.columns([4, 1], vertical_alignment="center")
@@ -262,27 +288,30 @@ def render_status_and_progress(snapshot: WorkflowSnapshot) -> WorkspaceProgress:
             ):
                 st.rerun()
 
-        with st.grid(4, min_column_width=200):
-            st.metric("Current stage", progress.current_stage_label, border=True)
-            st.metric(
+        with st.grid(4, min_column_width=190, gap="small"):
+            render_info_card("Current stage", progress.current_stage_label)
+            render_info_card(
                 "Workflow progress",
                 f"{progress.completed_stages} of {progress.total_stages} stages",
-                border=True,
             )
-            st.metric(
+            render_info_card(
                 "AI budget used",
                 f"${snapshot.total_cost_usd:.2f} / ${snapshot.budget_usd:.2f}",
-                help=f"Remaining AI budget: ${snapshot.remaining_budget_usd:.2f}",
-                border=True,
+                secondary=f"Remaining: ${snapshot.remaining_budget_usd:.2f}",
             )
-            st.metric("Last updated", _format_updated(snapshot.last_updated_at), border=True)
+            render_info_card(
+                "Last updated",
+                updated_date,
+                secondary=updated_time,
+            )
 
         st.progress(progress.completed_stages / progress.total_stages)
 
-        # Responsive 7-stage stepper: horizontal on desktop, wraps cleanly on tablet/mobile.
-        with st.grid(7, min_column_width=130, gap="small"):
-            for stg in progress.stages:
-                with st.container(border=True):
+        # Single-row 7-stage horizontal stepper; scrolls horizontally on narrow viewports.
+        stage_cols = st.columns(7, gap="small", wrap=False)
+        for col, stg in zip(stage_cols, progress.stages, strict=True):
+            with col:
+                with st.container(border=True, height="stretch"):
                     st.markdown(f"{stg.icon} **{stg.order}. {stg.title}**")
                     st.badge(stg.state_label, color=stg.badge_color)
                     for sub_name, sub_status in stg.sub_items:
