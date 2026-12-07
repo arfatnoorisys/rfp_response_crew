@@ -46,6 +46,8 @@ class Settings(BaseSettings):
     admin_users: str = Field(default="")
     evaluator_users: str = Field(default="")
     oidc_role_claim: str = Field(default="roles")
+    dev_auth_email: str | None = Field(default=None)
+    dev_auth_password: SecretStr | None = Field(default=None)
 
     # Phase 4: Document processing, chunking, and multilingual embeddings
     embedding_model: str = Field(default="gemini-embedding-001")

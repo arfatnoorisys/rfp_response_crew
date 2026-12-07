@@ -22,7 +22,11 @@ from src.schemas.compliance import (
 )
 from src.ui.components.action_panel import resolve_next_action
 from src.ui.components.workflow_progress import build_six_stage_progress
-from src.ui.context import has_admin_or_evaluator_access
+from src.ui.context import (
+    get_dev_signed_in_actor,
+    has_admin_or_evaluator_access,
+    verify_dev_credentials,
+)
 from src.ui.sections.compliance_section import summarize_compliance
 from src.ui.sections.requirements_section import filter_requirements, summarize_requirements
 
@@ -428,3 +432,56 @@ def test_all_workflow_status_render_states() -> None:
     assert rejected_cp2.overall_status_label == "Rejected"
     assert rejected_cp2.stages[5].state == "rejected"
     assert rejected_cp2.stages[5].sub_items == (("Approval", "Rejected"), ("Document", "Blocked"))
+
+
+def test_dev_password_sign_in_respects_env_and_production_guard() -> None:
+    """Dev .env sign-in works in development mode and is disabled in production."""
+    dev_settings = Settings(
+        _env_file=None,
+        app_env="development",
+        admin_users="admin@noorisys.com",
+        dev_auth_email="admin@noorisys.com",
+        dev_auth_password="test-dev-password",
+    )
+    assert verify_dev_credentials("Admin@noorisys.com", "test-dev-password", dev_settings) is True
+    assert verify_dev_credentials("admin@noorisys.com", "wrong-pass", dev_settings) is False
+
+    prod_settings = Settings(
+        _env_file=None,
+        app_env="production",
+        admin_users="admin@noorisys.com",
+        dev_auth_email="admin@noorisys.com",
+        dev_auth_password="test-dev-password",
+    )
+    assert verify_dev_credentials("admin@noorisys.com", "test-dev-password", prod_settings) is False
+
+    with (
+        patch("src.ui.context.st.session_state", {"dev_signed_in_actor": "admin@noorisys.com"}),
+        patch("src.ui.context.st.user", SimpleNamespace(is_logged_in=None)),
+    ):
+        assert get_dev_signed_in_actor(dev_settings) == "admin@noorisys.com"
+        assert has_admin_or_evaluator_access(dev_settings) is True
+        assert get_dev_signed_in_actor(prod_settings) is None
+
+
+def test_diagnostics_page_renders_for_authorized_admin_without_db() -> None:
+    """System Diagnostics renders AI configuration cleanly for authorized admins."""
+    dev_settings = Settings(
+        _env_file=None,
+        app_env="development",
+        database_url=None,
+        admin_users="admin@noorisys.com",
+        dev_auth_email="admin@noorisys.com",
+        dev_auth_password="test-dev-password",
+    )
+    diag_path = _PAGES_DIR / "diagnostics.py"
+    at = AppTest.from_file(diag_path, default_timeout=10)
+    at.session_state["dev_signed_in_actor"] = "admin@noorisys.com"
+    with (
+        patch("src.ui.context.get_cached_settings", return_value=dev_settings),
+        patch("src.ui.context.is_database_configured", return_value=False),
+        patch("src.ui.context.st.user", SimpleNamespace(is_logged_in=None)),
+    ):
+        at.run()
+    assert not at.exception
+    assert any("Primary model:" in c.value for c in at.caption)

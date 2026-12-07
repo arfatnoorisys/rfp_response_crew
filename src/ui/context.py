@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hmac
 from collections.abc import Callable, Mapping
 from typing import Any
 
@@ -28,6 +29,74 @@ from src.storage.s3 import S3Storage
 DATE_FORMAT = "DD/MM/YYYY"
 LANGUAGE_OPTIONS: list[str] = ["en", "fr"]
 LANGUAGE_LABELS: dict[str, str] = {"en": "English", "fr": "French"}
+_DEV_AUTH_SESSION_KEY = "dev_signed_in_actor"
+
+
+def _is_dev_password_auth_configured(settings: Settings) -> bool:
+    return (
+        settings.app_env == "development"
+        and bool((settings.dev_auth_email or "").strip())
+        and settings.dev_auth_password is not None
+        and bool(settings.dev_auth_password.get_secret_value())
+    )
+
+
+def verify_dev_credentials(email: str, password: str, settings: Settings) -> bool:
+    """Verify email/password against .env dev credentials in development mode only."""
+    if not _is_dev_password_auth_configured(settings) or settings.dev_auth_password is None:
+        return False
+    expected_email = (settings.dev_auth_email or "").strip().lower()
+    expected_password = settings.dev_auth_password.get_secret_value()
+    return hmac.compare_digest(email.strip().lower(), expected_email) and hmac.compare_digest(
+        password, expected_password
+    )
+
+
+def get_dev_signed_in_actor(settings: Settings | None = None) -> str | None:
+    """Return signed-in dev actor from session state when dev password auth is enabled."""
+    active = settings or get_cached_settings()
+    if not _is_dev_password_auth_configured(active):
+        return None
+    actor = st.session_state.get(_DEV_AUTH_SESSION_KEY)
+    if isinstance(actor, str) and actor.strip():
+        return actor.strip()
+    return None
+
+
+def render_dev_auth_sidebar(settings: Settings | None = None) -> None:
+    """Render a sidebar Sign in / Sign out control backed by .env in development mode."""
+    active = settings or get_cached_settings()
+    if not _is_dev_password_auth_configured(active):
+        return
+    if getattr(getattr(st, "user", None), "is_logged_in", None) is True:
+        return
+
+    actor = get_dev_signed_in_actor(active)
+    if actor:
+        st.sidebar.caption(f"Signed in: `{actor}`")
+        if st.sidebar.button(
+            "Sign out",
+            icon=":material/logout:",
+            key="dev_auth_signout_btn",
+            width="stretch",
+        ):
+            st.session_state.pop(_DEV_AUTH_SESSION_KEY, None)
+            st.rerun()
+        return
+
+    with st.sidebar.popover("Sign in", icon=":material/login:", width="stretch"):
+        with st.form("dev_auth_signin_form", enter_to_submit=False):
+            email_input = st.text_input("Email", key="dev_auth_email_input")
+            password_input = st.text_input(
+                "Password", type="password", key="dev_auth_password_input"
+            )
+            submitted = st.form_submit_button("Sign in", type="primary", width="stretch")
+        if submitted:
+            if verify_dev_credentials(email_input, password_input, active):
+                st.session_state[_DEV_AUTH_SESSION_KEY] = email_input.strip()
+                st.rerun()
+            else:
+                st.error("Invalid email or password.")
 
 
 def format_language(code: str) -> str:
@@ -77,7 +146,7 @@ def require_production_auth(
             st.stop()
             return None
         return "dev-authenticated"
-    return None
+    return get_dev_signed_in_actor(active)
 
 
 def get_oidc_claims() -> Mapping[str, Any] | None:
@@ -131,6 +200,8 @@ def get_current_auth_context(settings: Settings | None = None) -> AuthContext:
         )
         if raw_id and str(raw_id).strip():
             actor = str(raw_id).strip()
+    if actor is None:
+        actor = get_dev_signed_in_actor(active)
     claims = get_oidc_claims()
     return resolve_auth_context(actor, settings=active, oidc_claims=claims)
 
