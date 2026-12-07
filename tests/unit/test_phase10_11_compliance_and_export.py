@@ -994,3 +994,85 @@ def test_integer_financial_figures_and_bad_template_zip_are_rejected() -> None:
             approval=approval,
             template_bytes=b"not-a-zip",
         )
+
+
+def test_template_export_preserves_footer_page_fields_and_cleans_placeholders() -> None:
+    """Footer PAGE/NUMPAGES XML fields survive replacement and template artifacts are removed."""
+    from io import BytesIO
+
+    from docx import Document
+    from docx.oxml import OxmlElement
+    from docx.oxml.ns import qn
+
+    run_id = uuid4()
+    doc_id = uuid4()
+    draft = _sample_draft(run_id, doc_id)
+    est = _sample_estimate(run_id)
+    tmpl = ProposalTemplate(
+        id=uuid4(),
+        name="Noorisys Standard",
+        version=1,
+        is_active=True,
+        sections=[get_section_title(k, "en") for k in PROPOSAL_SECTION_KEYS],
+    )
+    approval = MagicMock(
+        approval_id=uuid4(),
+        actor="alice@noorisys.com",
+        proposal_version=1,
+        review_version=1,
+    )
+
+    tpl_doc = Document()
+    ftr_p = tpl_doc.sections[0].footer.paragraphs[0]
+    ftr_p.add_run("Confidential — Prepared for {{CLIENT_NAME}} | Page ")
+    for field_name, suffix in (("PAGE", " of "), ("NUMPAGES", "")):
+        r_begin = ftr_p.add_run()
+        fc1 = OxmlElement("w:fldChar")
+        fc1.set(qn("w:fldCharType"), "begin")
+        r_begin._r.append(fc1)
+        r_instr = ftr_p.add_run()
+        instr = OxmlElement("w:instrText")
+        instr.text = f" {field_name} "
+        r_instr._r.append(instr)
+        r_end = ftr_p.add_run()
+        fc2 = OxmlElement("w:fldChar")
+        fc2.set(qn("w:fldCharType"), "end")
+        r_end._r.append(fc2)
+        if suffix:
+            ftr_p.add_run(suffix)
+
+    tpl_doc.add_heading("1. Executive Summary", level=1)
+    tpl_doc.add_paragraph("Required Coverage: Tender overview")
+    tpl_doc.add_paragraph("{{EXECUTIVE_SUMMARY}}")
+    tpl_doc.add_heading("2.1 Empty Subheading", level=2)
+    tpl_doc.add_paragraph("{{CLIENT_OBJECTIVES}}")
+    tpl_doc.add_paragraph("Phases Overview: {{PROJECT_PHASES}}")
+    tpl_doc.add_heading("4. Architecture", level=1)
+    t_diag = tpl_doc.add_table(rows=1, cols=1)
+    t_diag.rows[0].cells[0].text = "[Optional Architecture Diagram Placeholder]"
+    t_purpose = tpl_doc.add_table(rows=1, cols=1)
+    t_purpose.rows[0].cells[0].text = "Section Purpose: Describe architecture."
+    tpl_doc.add_paragraph("{{ARCHITECTURE_OVERVIEW}}")
+
+    buf = BytesIO()
+    tpl_doc.save(buf)
+
+    out_bytes = render_proposal_docx(
+        draft=draft,
+        tender_title="Government services portal",
+        estimate=est,
+        template=tmpl,
+        approval=approval,
+        template_bytes=buf.getvalue(),
+    )
+    out_doc = Document(BytesIO(out_bytes))
+    ftr_xml = out_doc.sections[0].footer.paragraphs[0]._p.xml
+    assert "PAGE" in ftr_xml
+    assert "NUMPAGES" in ftr_xml
+    assert "Government services portal" in out_doc.sections[0].footer.paragraphs[0].text
+
+    body_text = "\n".join(p.text for p in out_doc.paragraphs)
+    assert "Required Coverage:" not in body_text
+    assert "2.1 Empty Subheading" not in body_text
+    assert "Phases Overview:" not in body_text
+    assert len(out_doc.tables) == 0
