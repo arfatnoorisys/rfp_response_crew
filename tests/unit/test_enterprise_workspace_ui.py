@@ -21,7 +21,7 @@ from src.schemas.compliance import (
     RequirementReview,
 )
 from src.ui.components.action_panel import resolve_next_action
-from src.ui.components.workflow_progress import build_seven_stage_progress
+from src.ui.components.workflow_progress import build_six_stage_progress
 from src.ui.context import has_admin_or_evaluator_access
 from src.ui.sections.compliance_section import summarize_compliance
 from src.ui.sections.requirements_section import filter_requirements, summarize_requirements
@@ -82,16 +82,18 @@ def _make_snapshot(
     )
 
 
-def test_seven_stage_progress_tracks_all_workflow_states() -> None:
-    """7-stage business stepper accurately reflects Checkpoint 1, Draft, CP2, and Export."""
+def test_six_stage_progress_tracks_all_workflow_states() -> None:
+    """6-stage business stepper accurately reflects Checkpoint 1, Draft, and CP2 + Delivery."""
     cp1_snap = _make_snapshot(
         run_status="awaiting_approval",
         current_step="checkpoint_1_pending",
         is_cp1=True,
         node_overrides={"requirements_analyst": "completed", "human_checkpoint_1": "paused"},
     )
-    prog1 = build_seven_stage_progress(cp1_snap)
+    prog1 = build_six_stage_progress(cp1_snap)
+    assert len(prog1.stages) == 6
     assert prog1.completed_stages == 1
+    assert prog1.total_stages == 6
     assert prog1.overall_status_label == "Awaiting Your Approval"
     assert prog1.stages[0].state == "completed"
     assert prog1.stages[1].state == "current"
@@ -111,9 +113,12 @@ def test_seven_stage_progress_tracks_all_workflow_states() -> None:
             "checkpoint_2": "completed",
         },
     )
-    prog_done = build_seven_stage_progress(exported_snap)
-    assert prog_done.completed_stages == 7
+    prog_done = build_six_stage_progress(exported_snap)
+    assert prog_done.completed_stages == 6
+    assert prog_done.total_stages == 6
     assert prog_done.overall_status_label == "Proposal Ready"
+    assert prog_done.stages[5].title == "Final Approval & Document Delivery"
+    assert prog_done.stages[5].sub_items == (("Approval", "Approved"), ("Document", "Ready"))
     assert all(s.state == "completed" for s in prog_done.stages)
 
 
@@ -324,13 +329,13 @@ def test_exported_proposal_overrides_stale_checkpoint_2_pause() -> None:
             "checkpoint_2": "paused",
         },
     )
-    prog = build_seven_stage_progress(stale_exported)
+    prog = build_six_stage_progress(stale_exported)
     assert prog.overall_status_label == "Proposal Ready"
-    assert prog.completed_stages == 7
-    assert prog.stages[5].title == "Final Approval"
+    assert prog.completed_stages == 6
+    assert prog.total_stages == 6
+    assert prog.stages[5].title == "Final Approval & Document Delivery"
     assert prog.stages[5].state == "completed"
-    assert prog.stages[6].title == "DOCX Export"
-    assert prog.stages[6].state == "completed"
+    assert prog.stages[5].sub_items == (("Approval", "Approved"), ("Document", "Ready"))
     assert prog.current_stage_label == "Complete"
 
     action = resolve_next_action(stale_exported)
@@ -341,7 +346,7 @@ def test_exported_proposal_overrides_stale_checkpoint_2_pause() -> None:
 
 def test_all_workflow_status_render_states() -> None:
     """Verify running, failed, rejected, and export-pending states map cleanly."""
-    running = build_seven_stage_progress(
+    running = build_six_stage_progress(
         _make_snapshot(
             run_status="running",
             current_step="writer",
@@ -361,7 +366,7 @@ def test_all_workflow_status_render_states() -> None:
         ("Estimator", "Completed"),
     )
 
-    failed = build_seven_stage_progress(
+    failed = build_six_stage_progress(
         _make_snapshot(
             run_status="failed",
             current_step="writer_failed",
@@ -377,7 +382,7 @@ def test_all_workflow_status_render_states() -> None:
     assert failed.overall_status_label == "Needs Attention"
     assert failed.stages[3].state == "failed"
 
-    export_pending = build_seven_stage_progress(
+    export_pending = build_six_stage_progress(
         _make_snapshot(
             run_status="running",
             current_step="checkpoint_2_approved",
@@ -392,16 +397,20 @@ def test_all_workflow_status_render_states() -> None:
             },
         )
     )
-    assert export_pending.stages[5].state == "completed"
-    assert export_pending.stages[6].state == "current"
-    assert export_pending.current_stage_label == "DOCX Export"
+    assert export_pending.stages[5].state == "current"
+    assert export_pending.stages[5].sub_items == (
+        ("Approval", "Approved"),
+        ("Document", "Generation pending"),
+    )
+    assert export_pending.current_stage_label == "Final Approval & Document Delivery"
+    assert export_pending.overall_status_label == "In Progress"
     export_action = resolve_next_action(
         _make_snapshot(run_status="running", current_step="checkpoint_2_approved")
     )
     assert export_action is not None
     assert export_action.target_section == "checkpoint_2_export"
 
-    rejected_cp2 = build_seven_stage_progress(
+    rejected_cp2 = build_six_stage_progress(
         _make_snapshot(
             run_status="rejected",
             current_step="checkpoint_2_rejected",
@@ -418,3 +427,4 @@ def test_all_workflow_status_render_states() -> None:
     )
     assert rejected_cp2.overall_status_label == "Rejected"
     assert rejected_cp2.stages[5].state == "rejected"
+    assert rejected_cp2.stages[5].sub_items == (("Approval", "Rejected"), ("Document", "Blocked"))

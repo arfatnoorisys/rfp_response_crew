@@ -65,7 +65,7 @@ _UI_SECTION_LABELS: dict[str, str] = {
     "research_estimation": "2. Research & Estimation",
     "proposal_draft": "3. Proposal Draft",
     "compliance_review": "4. Compliance Review",
-    "checkpoint_2_export": "5. Final Approval & DOCX",
+    "checkpoint_2_export": "5. Final Approval & Delivery",
 }
 
 

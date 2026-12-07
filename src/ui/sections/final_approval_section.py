@@ -39,11 +39,11 @@ def render_final_approval_section(
     exports: list[ProposalExportRecord],
     snapshot: WorkflowSnapshot,
 ) -> None:
-    """Render Step 6 & 7: Final Proposal Approval and Proposal Ready DOCX Export."""
-    st.subheader("Step 6 of 7: Final Proposal Approval")
+    """Render Step 6: Final Approval & Document Delivery (Checkpoint 2 + DOCX)."""
+    st.subheader("Step 6 of 6: Final Approval & Document Delivery")
     st.caption(
-        "Review the final proposal, compliance coverage, and commercial totals, then approve "
-        "to generate the controlled Noorisys Word (.docx) deliverable."
+        "Review the final proposal, compliance coverage, and commercial totals, complete "
+        "approval, and download the controlled Noorisys Word (.docx) deliverable."
     )
 
     if draft is None or review is None:
@@ -54,83 +54,18 @@ def render_final_approval_section(
     completed_exports = [e for e in exports if e.export_status == "completed"]
     short_ref = f"Run #{str(run.id)[:8].upper()}"
 
-    # Step 7: Proposal Ready completion card when DOCX is generated and stored
-    if completed_exports and cp2_approval is not None and cp2_approval.decision == "approved":
-        latest_exp = completed_exports[0]
-        generated_str = (
-            latest_exp.created_at.strftime("%d/%m/%Y %H:%M UTC")
-            if getattr(latest_exp, "created_at", None)
-            else "Completed"
-        )
-        with st.container(border=True):
-            st.success(
-                f"Your approved proposal for **{tender_name}** is ready to download.",
-                title="Proposal Ready",
-                icon=":material/task_alt:",
-            )
-            with st.grid(2, min_column_width=260, gap="small"):
-                render_info_card(
-                    "Tender",
-                    tender_name,
-                    secondary=f"{short_ref} · Draft v{draft.version}",
-                )
-                render_info_card(
-                    "Language",
-                    format_language(draft.language),
-                )
-                render_info_card(
-                    "File name",
-                    latest_exp.filename,
-                    help_text=latest_exp.filename,
-                )
-                render_info_card(
-                    "Export status",
-                    "Completed",
-                    secondary=f"Generated: {generated_str}",
-                )
-
-            dl_cache_key = f"ws_export_bytes_{latest_exp.export_id}"
-            if dl_cache_key not in st.session_state:
-                if st.button(
-                    "Prepare DOCX Download",
-                    type="primary",
-                    icon=":material/download:",
-                    key=f"ws_prepare_dl_{latest_exp.export_id}",
-                ):
-                    try:
-                        storage = S3Storage(settings)
-                        _, dl_bytes = run_db_or_stop(
-                            lambda s: get_authorized_export_bytes(
-                                s,
-                                run_id=run.id,
-                                export_id=latest_exp.export_id,
-                                storage=storage,
-                                actor=effective_actor,
-                            )
-                        )
-                        st.session_state[dl_cache_key] = dl_bytes
-                        st.rerun()
-                    except Exception as exc:
-                        st.error(f"Download failed: {format_ui_error(exc)}")
-            else:
-                st.download_button(
-                    "Download DOCX",
-                    data=st.session_state[dl_cache_key],
-                    file_name=latest_exp.filename,
-                    mime="application/vnd.openxmlformats-officedocument.wordprocessingml.document",
-                    type="primary",
-                    icon=":material/download:",
-                    key=f"ws_download_docx_{latest_exp.export_id}",
-                )
-
-    # Pre-approval summary metrics
+    # A. Final proposal review
     compliance_label = review.overall_status.replace("_", " ").capitalize()
     unresolved_count = counts.not_met + counts.needs_clarification
     commercial_total = f"${estimate_res.total_cost_usd:,.2f}" if estimate_res else "—"
     with st.container(border=True):
         st.markdown("#### Final Review Summary")
         with st.grid(4, min_column_width=185, gap="small"):
-            render_info_card("Proposal version", f"v{draft.version}")
+            render_info_card(
+                "Proposal version",
+                f"v{draft.version}",
+                secondary=format_language(draft.language),
+            )
             render_info_card("Compliance", compliance_label)
             render_info_card(
                 "Unresolved gaps",
@@ -162,7 +97,27 @@ def render_final_approval_section(
         st.markdown(f"### {sec.section_order}. {sec.title}")
         st.markdown(sec.content)
 
-    # Approval / Rejection Gate
+    if approval_history:
+        with st.expander("Approval history", expanded=False):
+            app_rows = [
+                {
+                    "Decision": a.decision.capitalize(),
+                    "Reviewer": a.actor,
+                    "Draft": f"v{a.proposal_version}",
+                    "Review": f"v{a.review_version}",
+                    "Active": "Yes" if a.is_active else "No",
+                    "Notes": a.comments or "",
+                }
+                for a in approval_history
+            ]
+            st.dataframe(
+                pd.DataFrame(app_rows),
+                width="stretch",
+                hide_index=True,
+                alt="Final approval history",
+            )
+
+    # B. Human approval
     eligible_for_decision = review.overall_status in ELIGIBLE_REVIEW_STATUSES
     already_approved = (
         cp2_approval is not None and cp2_approval.is_active and cp2_approval.decision == "approved"
@@ -231,49 +186,108 @@ def render_final_approval_section(
                     except Exception as exc:
                         st.error(f"Rejection failed: {format_ui_error(exc)}")
 
-    # Retry DOCX export only if approved and no completed export exists yet
-    if (
+    # C. Document delivery (integrated DOCX generation & download)
+    if completed_exports and cp2_approval is not None and cp2_approval.decision == "approved":
+        latest_exp = completed_exports[0]
+        generated_str = (
+            latest_exp.created_at.strftime("%d/%m/%Y %H:%M UTC")
+            if getattr(latest_exp, "created_at", None)
+            else "Completed"
+        )
+        with st.container(border=True):
+            st.success(
+                f"Your approved proposal for **{tender_name}** is ready to download.",
+                title="Document Delivery",
+                icon=":material/task_alt:",
+            )
+            with st.grid(2, min_column_width=260, gap="small"):
+                render_info_card(
+                    "Tender",
+                    tender_name,
+                    secondary=f"{short_ref} · Draft v{draft.version}",
+                )
+                render_info_card(
+                    "Language",
+                    format_language(draft.language),
+                )
+                render_info_card(
+                    "File name",
+                    latest_exp.filename,
+                    help_text=latest_exp.filename,
+                )
+                render_info_card(
+                    "Export status",
+                    "Completed",
+                    secondary=f"Generated: {generated_str}",
+                )
+
+            dl_cache_key = f"ws_export_bytes_{latest_exp.export_id}"
+            if dl_cache_key not in st.session_state:
+                if st.button(
+                    "Prepare DOCX Download",
+                    type="primary",
+                    icon=":material/download:",
+                    key=f"ws_prepare_dl_{latest_exp.export_id}",
+                ):
+                    try:
+                        storage = S3Storage(settings)
+                        _, dl_bytes = run_db_or_stop(
+                            lambda s: get_authorized_export_bytes(
+                                s,
+                                run_id=run.id,
+                                export_id=latest_exp.export_id,
+                                storage=storage,
+                                actor=effective_actor,
+                            )
+                        )
+                        st.session_state[dl_cache_key] = dl_bytes
+                        st.rerun()
+                    except Exception as exc:
+                        st.error(f"Download failed: {format_ui_error(exc)}")
+            else:
+                st.download_button(
+                    "Download DOCX",
+                    data=st.session_state[dl_cache_key],
+                    file_name=latest_exp.filename,
+                    mime="application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+                    type="primary",
+                    icon=":material/download:",
+                    key=f"ws_download_docx_{latest_exp.export_id}",
+                )
+    elif (
         already_approved
         and cp2_approval is not None
         and not any(e.approval_id == cp2_approval.approval_id for e in completed_exports)
     ):
-        if st.button(
-            "Generate DOCX Export",
-            type="primary",
-            icon=":material/description:",
-            key=f"ws_retry_export_{run.id}_{cp2_approval.approval_id}",
-        ):
-            try:
-                storage = S3Storage(settings)
-                run_db_or_stop(
-                    lambda s: export_approved_proposal(
-                        s,
-                        run_id=run.id,
-                        storage=storage,
-                        actor=effective_actor,
-                        langfuse_client=get_langfuse_client(settings),
-                    )
-                )
-                st.rerun()
-            except Exception as exc:
-                st.error(f"DOCX export failed: {format_ui_error(exc)}")
-
-    if approval_history:
-        with st.expander("Approval history", expanded=False):
-            app_rows = [
-                {
-                    "Decision": a.decision.capitalize(),
-                    "Reviewer": a.actor,
-                    "Draft": f"v{a.proposal_version}",
-                    "Review": f"v{a.review_version}",
-                    "Active": "Yes" if a.is_active else "No",
-                    "Notes": a.comments or "",
-                }
-                for a in approval_history
-            ]
-            st.dataframe(
-                pd.DataFrame(app_rows),
-                width="stretch",
-                hide_index=True,
-                alt="Final approval history",
+        with st.container(border=True):
+            st.info(
+                f"Final approval recorded by `{cp2_approval.actor}`. "
+                "Generate the Word (.docx) deliverable below.",
+                title="Document generation pending",
+                icon=":material/description:",
             )
+            if st.button(
+                "Generate DOCX Export",
+                type="primary",
+                icon=":material/description:",
+                key=f"ws_retry_export_{run.id}_{cp2_approval.approval_id}",
+            ):
+                try:
+                    storage = S3Storage(settings)
+                    run_db_or_stop(
+                        lambda s: export_approved_proposal(
+                            s,
+                            run_id=run.id,
+                            storage=storage,
+                            actor=effective_actor,
+                            langfuse_client=get_langfuse_client(settings),
+                        )
+                    )
+                    st.rerun()
+                except Exception as exc:
+                    st.error(f"DOCX export failed: {format_ui_error(exc)}")
+    elif snapshot.run_status != "rejected":
+        st.caption(
+            "Document delivery: Word (.docx) generation and download become available after "
+            "Final Approval."
+        )

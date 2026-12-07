@@ -64,7 +64,7 @@ def render_compliance_section(
     snapshot: WorkflowSnapshot,
 ) -> None:
     """Render Step 5: Compliance Review with prominent gap visibility."""
-    st.subheader("Step 5 of 7: Compliance Review")
+    st.subheader("Step 5 of 6: Compliance Review")
     st.caption(
         "Verify that every mandatory requirement is answered, all claims are backed by "
         "evidence, and commercial figures match the approved estimate."

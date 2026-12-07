@@ -32,7 +32,7 @@ from src.schemas.proposal import (
     ProposalDraft,
     ProposalSection,
 )
-from src.ui.components.workflow_progress import build_seven_stage_progress
+from src.ui.components.workflow_progress import build_six_stage_progress
 from src.ui.pages.tender_analysis import _UI_SECTION_LABELS
 from src.ui.workflow_view import build_graph_display_model
 
@@ -523,8 +523,8 @@ def test_ui_hides_parallel_join_and_groups_research_and_estimation() -> None:
         tender_name="Test Tender",
     )
 
-    prog = build_seven_stage_progress(snap)
-    assert len(prog.stages) == 7
+    prog = build_six_stage_progress(snap)
+    assert len(prog.stages) == 6
     assert all("join" not in s.title.lower() for s in prog.stages)
     stage_3 = prog.stages[2]
     assert stage_3.title == "Research & Estimation"

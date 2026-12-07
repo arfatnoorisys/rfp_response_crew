@@ -57,7 +57,7 @@ def render_proposal_section(
     snapshot: WorkflowSnapshot,
 ) -> None:
     """Render Step 4: 9-section Proposal Draft review interface."""
-    st.subheader("Step 4 of 7: Proposal Draft")
+    st.subheader("Step 4 of 6: Proposal Draft")
     st.caption(
         "Review all nine sections of the generated proposal draft. Draft content is not "
         "approved for client issue until it passes Compliance Review and Final Approval."

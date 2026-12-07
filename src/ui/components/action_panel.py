@@ -56,10 +56,10 @@ def resolve_next_action(snapshot: WorkflowSnapshot) -> NextAction | None:
             severity="info",
             title="Next step: Generate Word (.docx) export",
             description=(
-                "Final approval is recorded. Open Final Approval & DOCX to generate and download "
-                "the deliverable."
+                "Final approval is recorded. Open Final Approval & Document Delivery to generate "
+                "and download the deliverable."
             ),
-            button_label="Open Final Approval & DOCX",
+            button_label="Open Final Approval & Delivery",
             target_section="checkpoint_2_export",
         )
 
