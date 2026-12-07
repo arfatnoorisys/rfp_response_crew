@@ -60,14 +60,6 @@ _UI_SECTION_KEYS: tuple[str, ...] = (
     "checkpoint_2_export",
 )
 
-_UI_SECTION_LABELS: dict[str, str] = {
-    "checkpoint_1": "1. Requirements",
-    "research_estimation": "2. Research & Estimation",
-    "proposal_draft": "3. Proposal Draft",
-    "compliance_review": "4. Compliance Review",
-    "checkpoint_2_export": "5. Final Approval & Delivery",
-}
-
 
 def resolve_default_workspace_section(
     snapshot: WorkflowSnapshot | None,
@@ -307,41 +299,26 @@ def render_page() -> None:
         wf_snapshot,
     ) = bundle
 
-    # 1. Primary status card + 7-stage responsive stepper
+    # 1. Compact workflow summary & collapsible execution details
     render_status_and_progress(wf_snapshot)
 
-    # 2. One clear next action panel
-    nav_key = f"ws_section_nav_{run.id}"
-    default_section = _normalize_ui_section(
+    # 2. Resolve active stage automatically from persisted state (or explicit ?section= link)
+    active_section = _normalize_ui_section(
         resolve_default_workspace_section(wf_snapshot, requested_section)
     )
-    if nav_key not in st.session_state:
-        st.session_state[nav_key] = default_section
 
     def _navigate_to_section(target: str) -> None:
-        normalized = _normalize_ui_section(target)
-        st.session_state[nav_key] = normalized
-        st.query_params["section"] = normalized
+        st.query_params["section"] = _normalize_ui_section(target)
         st.rerun()
 
-    current_active = _normalize_ui_section(str(st.session_state.get(nav_key, default_section)))
-    render_next_action_panel(
-        wf_snapshot,
-        on_navigate=_navigate_to_section,
-        current_section=current_active,
-    )
+    if requested_section is not None:
+        render_next_action_panel(
+            wf_snapshot,
+            on_navigate=_navigate_to_section,
+            current_section=active_section,
+        )
 
-    # 3. Guided section navigation
-    active_section = st.segmented_control(
-        "Workspace stage",
-        options=list(_UI_SECTION_KEYS),
-        format_func=lambda k: _UI_SECTION_LABELS[k],
-        key=nav_key,
-    )
-    if active_section is None:
-        active_section = default_section
-
-    # 4. Active stage content
+    # 3. Active stage content only (no duplicate multi-tab stage navigation)
     if active_section == "checkpoint_1":
         render_requirements_section(
             settings=settings,

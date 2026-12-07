@@ -13,6 +13,13 @@ from sqlalchemy.orm import Session
 from src.config import Settings, get_settings
 from src.database.session import session_scope
 from src.observability.langfuse_client import redact_string
+from src.providers.base import (
+    ProviderAuthError,
+    ProviderError,
+    ProviderNetworkError,
+    ProviderRateLimitError,
+    ProviderTimeoutError,
+)
 from src.providers.embeddings import GeminiEmbeddingProvider
 from src.services.auth_service import (
     BENCHMARK_ROLES,
@@ -241,6 +248,31 @@ def format_ui_error(exc: Exception) -> str:
         )
     if "accessdenied" in lower or "invalidaccesskeyid" in lower or "signaturedoesnotmatch" in lower:
         return "S3 authentication failed. Check `S3_ACCESS_KEY_ID` and `S3_SECRET_ACCESS_KEY`."
+    if isinstance(exc, ProviderRateLimitError) or "429" in lower or "resource_exhausted" in lower:
+        return (
+            "The AI service is temporarily rate-limited (HTTP 429). Wait a moment and retry; "
+            "completed steps are saved and will not be re-run."
+        )
+    if isinstance(exc, ProviderTimeoutError):
+        return "The AI service request timed out. Please retry; completed steps are saved."
+    if isinstance(exc, ProviderAuthError):
+        return "AI provider authentication failed. Check the configured API credentials."
+    if isinstance(exc, ProviderNetworkError) or "503" in lower or "unavailable" in lower:
+        if "503" in lower or "unavailable" in lower or "high demand" in lower:
+            return (
+                "The AI model is temporarily experiencing high demand (HTTP 503). Automatic "
+                "retries were attempted—please wait a moment and try again; completed steps are "
+                "saved."
+            )
+        return (
+            "A temporary AI service connection error occurred. Automatic retries were attempted—"
+            "please try again in a moment; completed steps are saved."
+        )
+    if isinstance(exc, ProviderError):
+        return (
+            "The AI provider could not complete this request. Please try again or inspect "
+            "System Diagnostics."
+        )
     settings = get_cached_settings()
     if settings.app_env in {"staging", "production"}:
         return f"Unexpected error ({type(exc).__name__})."

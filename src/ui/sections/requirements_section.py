@@ -467,7 +467,8 @@ def render_requirements_section(
                     retrieval_svc = RetrievalService(settings=settings)
                     edits = _build_edits_from_df(edited_df) if not edited_df.empty else []
                     with st.spinner(
-                        "Saving edits, recording approval, and starting research & estimation..."
+                        "Saving edits, recording approval, and running research, estimation, "
+                        "drafting, and compliance review..."
                     ):
                         with session_scope() as session:
                             if edits:
@@ -496,8 +497,13 @@ def render_requirements_section(
                                 langfuse_client=lf_client,
                                 router=router,
                                 retrieval_service=retrieval_svc,
+                                run_writer_after_join=True,
+                                run_compliance_after_writer=True,
                             )
-                    st.success("Requirements approved. Research and estimation started.")
+                    st.success(
+                        "Requirements approved. Research, estimation, drafting, and compliance "
+                        "review completed."
+                    )
                     st.rerun()
                 except Exception as exc:
                     st.error(f"Approval failed: {format_ui_error(exc)}")

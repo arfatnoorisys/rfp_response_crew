@@ -86,6 +86,9 @@ def _map_gemini_error(exc: Exception) -> ProviderError:
     if (
         isinstance(exc, (ConnectionError, httpx.NetworkError))
         or "unavailable" in exc_name
+        or "unavailable" in lower
+        or "high demand" in lower
+        or "overloaded" in lower
         or "500" in lower
         or "502" in lower
         or "503" in lower
