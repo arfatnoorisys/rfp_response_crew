@@ -968,6 +968,7 @@ def resume_checkpoint_1(
     budget_usd: Decimal = DEFAULT_RUN_BUDGET_USD,
     max_steps: int = MAX_RUN_STEPS,
     run_writer_after_join: bool = True,
+    run_compliance_after_writer: bool = False,
 ) -> Checkpoint1ResumeOutcome:
     """Resume the paused LangGraph workflow at Checkpoint 1 using the run's stable thread_id."""
     session.execute(select(Run.id).where(Run.id == run_id).with_for_update())
@@ -1033,6 +1034,9 @@ def resume_checkpoint_1(
             session_factory=session_factory,
             run_downstream_after_approval=run_downstream,
             run_writer_after_join=run_downstream and run_writer_after_join,
+            run_compliance_after_writer=(
+                run_downstream and run_writer_after_join and run_compliance_after_writer
+            ),
         )
         config = {"configurable": {"thread_id": thread_id}}
         snapshot = graph.get_state(config)
@@ -1532,6 +1536,7 @@ def run_phase8_parallel(
     checkpointer: BaseCheckpointSaver[Any] | None = None,
     langfuse_client: Any = None,
     run_writer_after_join: bool = False,
+    run_compliance_after_writer: bool = False,
 ) -> Phase8ParallelOutcome:
     """Execute or recover concurrent Researcher + Estimator on the unified LangGraph thread."""
     lf_client = langfuse_client if langfuse_client is not None else get_langfuse_client(settings)
@@ -1583,6 +1588,7 @@ def run_phase8_parallel(
             session_factory=session_factory,
             run_downstream_after_approval=True,
             run_writer_after_join=run_writer_after_join,
+            run_compliance_after_writer=run_writer_after_join and run_compliance_after_writer,
             branch_tracker=tracker,
         )
         config = {"configurable": {"thread_id": thread_id}}
@@ -1911,6 +1917,7 @@ def run_phase9_writer(
     checkpointer: BaseCheckpointSaver[Any] | None = None,
     langfuse_client: Any = None,
     force_regenerate: bool = False,
+    run_compliance_after_writer: bool = False,
 ) -> Phase9WriterOutcome:
     """Execute or recover Phase 9 Writer on the unified LangGraph thread after parallel join."""
     lf_client = langfuse_client if langfuse_client is not None else get_langfuse_client(settings)
@@ -1954,6 +1961,7 @@ def run_phase9_writer(
             session_factory=session_factory,
             run_downstream_after_approval=True,
             run_writer_after_join=True,
+            run_compliance_after_writer=run_compliance_after_writer,
             force_regenerate_writer=force_regenerate,
             branch_tracker=tracker,
         )

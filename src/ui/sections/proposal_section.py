@@ -35,6 +35,7 @@ def _execute_writer_action(
                 settings=settings,
                 langfuse_client=lf_client,
                 force_regenerate=force_regenerate,
+                run_compliance_after_writer=True,
             )
         if outcome.reused_draft:
             st.info("Loaded existing proposal draft.")

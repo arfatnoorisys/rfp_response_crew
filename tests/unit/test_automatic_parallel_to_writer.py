@@ -33,7 +33,7 @@ from src.schemas.proposal import (
     ProposalSection,
 )
 from src.ui.components.workflow_progress import build_six_stage_progress
-from src.ui.pages.tender_analysis import _UI_SECTION_LABELS
+from src.ui.pages.tender_analysis import _UI_SECTION_KEYS
 from src.ui.workflow_view import build_graph_display_model
 
 
@@ -471,8 +471,8 @@ def test_branch_failure_and_missing_output_block_writer_then_recover_idempotentl
 
 
 def test_ui_hides_parallel_join_and_groups_research_and_estimation() -> None:
-    """User-facing stepper, node list, and section tabs omit Parallel Join."""
-    assert "join" not in " ".join(_UI_SECTION_LABELS.values()).lower()
+    """User-facing stepper, node list, and section keys omit Parallel Join."""
+    assert "join" not in " ".join(_UI_SECTION_KEYS).lower()
 
     node_ids = (
         "requirements_analyst",
@@ -536,3 +536,138 @@ def test_ui_hides_parallel_join_and_groups_research_and_estimation() -> None:
 
     diag_models = {m.node_id for m in build_graph_display_model(snap, include_internal=True)}
     assert "join_research_and_estimation" in diag_models
+
+
+def test_checkpoint_1_auto_continues_through_compliance_to_checkpoint_2() -> None:
+    """Approving CP1 with run_compliance_after_writer=True runs through Reviewer to CP2."""
+    from contextlib import ExitStack
+    from types import SimpleNamespace
+
+    from src.schemas.compliance import ComplianceReview
+
+    run, _, rc, tpl, steps, lock, factory = _make_run_harness()
+    saver = MemorySaver()
+    _seed_paused_cp1_thread(run, saver)
+    res_out = _sample_research(run.id)
+    est_out = _sample_estimate(run.id, rc, tpl)
+    draft_out = _sample_draft(run.id)
+    review_out = ComplianceReview(
+        run_id=run.id,
+        proposal_version=1,
+        requirements_version=1,
+        review_version=1,
+        correction_cycle=0,
+        overall_status="passed",
+        requirement_reviews=[],
+        claim_reviews=[],
+        financial_reviews=[],
+    )
+    events: list[str] = []
+
+    def _run_researcher(*args, **kwargs):
+        with lock:
+            events.append("researcher_done")
+            run.research_result = res_out.model_dump(mode="json")
+            run.research_status = "completed"
+        return res_out
+
+    def _run_estimator(*args, **kwargs):
+        with lock:
+            events.append("estimator_done")
+            run.estimation_result = est_out.model_dump(mode="json")
+            run.estimation_status = "completed"
+        return est_out
+
+    def _gen_draft(*args, **kwargs):
+        with lock:
+            events.append("writer_done")
+            run.proposal_draft = draft_out.model_dump(mode="json")
+            run.writer_status = "completed"
+            run.current_step = "phase_9_completed"
+        return draft_out, False
+
+    def _run_review(*args, **kwargs):
+        with lock:
+            events.append("reviewer_done")
+            run.status = "awaiting_approval"
+            run.current_step = "checkpoint_2_pending"
+        return review_out, False
+
+    def _build_writer_input(*args, **kwargs):
+        return MagicMock(
+            requirements_version=1,
+            tender_language="en",
+            research_result=res_out,
+            estimate_result=est_out,
+        )
+
+    def _get_completed(_s, _rid, key):
+        with lock:
+            st = steps.get(key)
+            return st if st is not None and st.status == "completed" else None
+
+    def _reserve(_s, *, run_id, agent_name, step_name, idempotency_key, max_steps=40):
+        with lock:
+            steps[idempotency_key] = RunStep(
+                run_id=run_id,
+                agent_name=agent_name,
+                step_name=step_name,
+                status="running",
+                idempotency_key=idempotency_key,
+            )
+
+    def _record(_s, *, run_id, agent_name, step_name, idempotency_key, status="completed", **kw):
+        with lock:
+            st = steps.get(idempotency_key)
+            if st is not None:
+                st.status = status
+
+    patches = [
+        patch(
+            "src.agents.supervisor.verify_checkpoint_1_approval",
+            return_value=SimpleNamespace(requirements_version=1, approved_by="pm@noorisys.com"),
+        ),
+        patch("src.agents.supervisor.authorize_run_actor", return_value="pm@noorisys.com"),
+        patch("src.agents.supervisor.get_completed_step", side_effect=_get_completed),
+        patch("src.agents.supervisor.reserve_run_step", side_effect=_reserve),
+        patch("src.agents.supervisor.record_step_cost", side_effect=_record),
+        patch("src.agents.supervisor.check_run_budget", return_value=Decimal("2.50")),
+        patch("src.agents.supervisor.get_run_total_cost", return_value=Decimal("0.50")),
+        patch("src.agents.supervisor.run_researcher", side_effect=_run_researcher),
+        patch("src.agents.supervisor.run_estimator", side_effect=_run_estimator),
+        patch("src.agents.supervisor.save_research_result"),
+        patch("src.agents.supervisor.save_estimate_result"),
+        patch("src.agents.supervisor.load_research_result", return_value=res_out),
+        patch("src.agents.supervisor.load_estimate_result", return_value=est_out),
+        patch("src.agents.supervisor.build_writer_input", side_effect=_build_writer_input),
+        patch("src.agents.supervisor.resolve_writer_step_key", return_value=(1, "writer:v1")),
+        patch(
+            "src.agents.supervisor.load_proposal_draft",
+            side_effect=lambda _s, _rid: draft_out if run.writer_status == "completed" else None,
+        ),
+        patch("src.agents.supervisor.generate_proposal_draft", side_effect=_gen_draft),
+        patch("src.agents.supervisor.review_latest_proposal_draft", side_effect=_run_review),
+    ]
+    with ExitStack() as stack:
+        for p in patches:
+            stack.enter_context(p)
+        with factory() as s:
+            outcome = resume_checkpoint_1(
+                s,
+                run_id=run.id,
+                decision="approved",
+                actor="pm@noorisys.com",
+                router=MagicMock(),
+                retrieval_service=MagicMock(),
+                session_factory=factory,
+                checkpointer=saver,
+                run_writer_after_join=True,
+                run_compliance_after_writer=True,
+            )
+
+    assert "researcher_done" in events
+    assert "estimator_done" in events
+    assert "writer_done" in events
+    assert events[-1] == "reviewer_done"
+    assert outcome.current_step == "checkpoint_2_pending"
+    assert outcome.status == "awaiting_approval"

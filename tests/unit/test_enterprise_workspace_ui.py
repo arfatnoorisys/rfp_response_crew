@@ -21,8 +21,12 @@ from src.schemas.compliance import (
     RequirementReview,
 )
 from src.ui.components.action_panel import resolve_next_action
-from src.ui.components.workflow_progress import build_six_stage_progress
+from src.ui.components.workflow_progress import (
+    build_six_stage_progress,
+    describe_current_activity,
+)
 from src.ui.context import (
+    format_ui_error,
     get_dev_signed_in_actor,
     has_admin_or_evaluator_access,
     verify_dev_credentials,
@@ -485,3 +489,81 @@ def test_diagnostics_page_renders_for_authorized_admin_without_db() -> None:
         at.run()
     assert not at.exception
     assert any("Primary model:" in c.value for c in at.caption)
+
+
+def test_compact_activity_descriptions_match_authoritative_state() -> None:
+    """Compact summary descriptions reflect actual persisted state across all stages."""
+    cp1_snap = _make_snapshot(
+        run_status="awaiting_approval",
+        current_step="checkpoint_1_pending",
+        is_cp1=True,
+        node_overrides={"requirements_analyst": "completed", "human_checkpoint_1": "paused"},
+    )
+    cp1_prog = build_six_stage_progress(cp1_snap)
+    assert "approve the compliance matrix" in describe_current_activity(cp1_snap, cp1_prog).lower()
+
+    writer_snap = _make_snapshot(
+        run_status="running",
+        current_step="writer",
+        node_overrides={
+            "requirements_analyst": "completed",
+            "human_checkpoint_1": "completed",
+            "researcher": "completed",
+            "estimator": "completed",
+            "writer": "running",
+        },
+    )
+    writer_prog = build_six_stage_progress(writer_snap)
+    assert "writer is preparing" in describe_current_activity(writer_snap, writer_prog).lower()
+
+    cp2_snap = _make_snapshot(
+        run_status="awaiting_approval",
+        current_step="checkpoint_2_pending",
+        is_cp2=True,
+        node_overrides={
+            "requirements_analyst": "completed",
+            "human_checkpoint_1": "completed",
+            "researcher": "completed",
+            "estimator": "completed",
+            "writer": "completed",
+            "compliance_reviewer": "completed",
+            "checkpoint_2": "paused",
+        },
+    )
+    cp2_prog = build_six_stage_progress(cp2_snap)
+    assert "approve to generate" in describe_current_activity(cp2_snap, cp2_prog).lower()
+
+    exported_snap = _make_snapshot(
+        run_status="completed",
+        current_step="proposal_exported",
+        node_overrides={
+            "requirements_analyst": "completed",
+            "human_checkpoint_1": "completed",
+            "researcher": "completed",
+            "estimator": "completed",
+            "writer": "completed",
+            "compliance_reviewer": "completed",
+            "checkpoint_2": "completed",
+        },
+    )
+    exported_prog = build_six_stage_progress(exported_snap)
+    assert "ready for download" in describe_current_activity(exported_snap, exported_prog).lower()
+
+
+def test_format_ui_error_sanitizes_provider_503_and_429() -> None:
+    """Transient AI provider errors render clean, actionable messages without raw JSON."""
+    from src.providers.base import ProviderNetworkError, ProviderRateLimitError
+
+    err_503 = ProviderNetworkError(
+        "Gemini transient network error: 503 UNAVAILABLE. {'error': {'code': 503}}",
+        provider="gemini",
+    )
+    msg_503 = format_ui_error(err_503)
+    assert "HTTP 503" in msg_503
+    assert "high demand" in msg_503
+    assert "{'error'" not in msg_503
+
+    err_429 = ProviderRateLimitError("429 RESOURCE_EXHAUSTED", provider="gemini")
+    msg_429 = format_ui_error(err_429)
+    assert "HTTP 429" in msg_429
+    assert "rate-limited" in msg_429

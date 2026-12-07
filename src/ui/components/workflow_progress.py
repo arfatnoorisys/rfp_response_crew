@@ -8,7 +8,7 @@ from typing import Literal
 
 import streamlit as st
 
-from src.agents.supervisor import NodeStatus, WorkflowSnapshot
+from src.agents.supervisor import NodeExecutionSnapshot, NodeStatus, WorkflowSnapshot
 from src.ui.components.cards import render_info_card
 from src.ui.context import format_language
 
@@ -282,16 +282,103 @@ def build_six_stage_progress(snapshot: WorkflowSnapshot) -> WorkspaceProgress:
     )
 
 
+def describe_current_activity(snapshot: WorkflowSnapshot, progress: WorkspaceProgress) -> str:
+    """Return a concise, state-driven description of what the workflow is doing."""
+    step = snapshot.current_step or ""
+    if step == "proposal_exported":
+        return "Approved and exported as a Word (.docx) deliverable. Ready for download."
+    if snapshot.run_status == "rejected" or step in {
+        "checkpoint_1_rejected",
+        "checkpoint_2_rejected",
+    }:
+        return "Workflow stopped because the proposal or requirements matrix was rejected."
+    if snapshot.run_status == "failed" or any(s.state == "failed" for s in progress.stages):
+        return "Execution paused due to an error. Inspect the active stage below to retry safely."
+    if progress.stages[1].state == "current":
+        return (
+            "Requirements extraction complete. Review and approve the compliance matrix below "
+            "to run research, estimation, drafting, and compliance review."
+        )
+    if step == "checkpoint_2_approved":
+        return "Final approval recorded. Word (.docx) generation is pending below."
+    if progress.stages[5].state == "current":
+        return (
+            "Drafting and compliance review complete. Review the proposal below and approve "
+            "to generate the final Word (.docx) document."
+        )
+    if step in {
+        "checkpoint_1_approved",
+        "parallel_research_and_estimation",
+        "research_and_estimation",
+    }:
+        return "Researcher and Estimator are running in parallel."
+    if step in {"phase_8_completed", "writer", "proposal_draft"}:
+        return "Research and estimation completed. The Writer is preparing the proposal."
+    if step in {"phase_9_completed", "compliance_reviewer", "writer_correction_required"}:
+        return "Proposal draft ready. Compliance Reviewer is checking requirements and evidence."
+    return "Requirements Analyst is extracting requirements from the tender."
+
+
 def _format_updated_parts(dt: datetime | None) -> tuple[str, str | None]:
     if dt is None:
         return "—", None
     return dt.strftime("%d/%m/%Y"), dt.strftime("%H:%M UTC")
 
 
+def _format_exec_dt(dt: datetime | None) -> str:
+    if dt is None:
+        return "—"
+    return dt.strftime("%d/%m/%Y %H:%M UTC")
+
+
+def _render_execution_details(snapshot: WorkflowSnapshot) -> None:
+    """Render collapsible agent execution timeline without exposing Parallel Join."""
+    ordered_nodes = (
+        ("requirements_analyst", "1. Requirements Analyst"),
+        ("human_checkpoint_1", "2. Checkpoint 1 (Requirements Approval)"),
+        ("researcher", "3a. Researcher (Parallel)"),
+        ("estimator", "3b. Estimator (Parallel)"),
+        ("writer", "4. Proposal Writer"),
+        ("compliance_reviewer", "5. Compliance Reviewer"),
+        ("checkpoint_2", "6. Final Approval & DOCX Delivery"),
+    )
+    with st.expander("Execution details", expanded=False, icon=":material/monitoring:"):
+        for node_id, display_label in ordered_nodes:
+            node: NodeExecutionSnapshot | None = snapshot.nodes.get(node_id)
+            if node is None:
+                continue
+            status_text = node.status.replace("_", " ").capitalize()
+            dur_text = f"{node.duration_ms} ms" if node.duration_ms is not None else "—"
+            summary = node.error_summary or node.output_summary or status_text
+            st.markdown(
+                f"**{display_label}** · `{status_text}` · "
+                f"Started: {_format_exec_dt(node.started_at)} · "
+                f"Completed: {_format_exec_dt(node.completed_at)} · "
+                f"Duration: {dur_text} · Retries: {node.retry_count} · Cost: `${node.cost_usd:.4f}`"
+            )
+            st.caption(summary)
+        if snapshot.trace_url:
+            st.link_button(
+                "Open Langfuse trace",
+                url=snapshot.trace_url,
+                icon=":material/open_in_new:",
+            )
+
+
 def render_status_and_progress(snapshot: WorkflowSnapshot) -> WorkspaceProgress:
-    """Render the business-friendly status summary card and 6-stage responsive stepper."""
+    """Render compact workflow status summary and collapsible execution details."""
     progress = build_six_stage_progress(snapshot)
     updated_date, updated_time = _format_updated_parts(snapshot.last_updated_at)
+    current_stg = next(
+        (stg for stg in progress.stages if stg.state in {"current", "failed", "rejected"}),
+        None,
+    )
+    stage_display = (
+        f"Stage {current_stg.order} of {progress.total_stages}: {current_stg.title}"
+        if current_stg is not None
+        else f"{progress.completed_stages} of {progress.total_stages}: Complete"
+    )
+    activity_text = describe_current_activity(snapshot, progress)
 
     with st.container(border=True):
         top_left, top_right = st.columns([4, 1], vertical_alignment="center")
@@ -311,7 +398,7 @@ def render_status_and_progress(snapshot: WorkflowSnapshot) -> WorkspaceProgress:
                 st.rerun()
 
         with st.grid(4, min_column_width=190, gap="small"):
-            render_info_card("Current stage", progress.current_stage_label)
+            render_info_card("Current stage", stage_display)
             render_info_card(
                 "Workflow progress",
                 f"{progress.completed_stages} of {progress.total_stages} stages",
@@ -328,14 +415,13 @@ def render_status_and_progress(snapshot: WorkflowSnapshot) -> WorkspaceProgress:
             )
 
         st.progress(progress.completed_stages / progress.total_stages)
+        if progress.overall_status_label == "Awaiting Your Approval":
+            st.warning(activity_text, icon=":material/pending_actions:")
+        elif progress.overall_status_label == "Needs Attention":
+            st.error(activity_text, icon=":material/error:")
+        else:
+            st.caption(activity_text)
 
-        # Balanced 6-stage grid: 6x1 on desktop, 3x2 on tablet, 1x6 vertical on mobile.
-        with st.grid(6, min_column_width=145, gap="small"):
-            for stg in progress.stages:
-                with st.container(border=True, height="stretch"):
-                    st.markdown(f"{stg.icon} **{stg.order}. {stg.title}**")
-                    st.badge(stg.state_label, color=stg.badge_color)
-                    for sub_name, sub_status in stg.sub_items:
-                        st.caption(f"{sub_name}: {sub_status}")
+        _render_execution_details(snapshot)
 
     return progress

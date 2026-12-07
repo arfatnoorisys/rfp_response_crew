@@ -247,3 +247,92 @@ def test_cloudflare_invalid_account_id_raises_auth_error() -> None:
     provider = CloudflareProvider(api_token="cf-token", account_id="../evil")
     with pytest.raises(ProviderAuthError, match="invalid format"):
         provider.generate(LLMRequest(user_prompt="Hi"))
+
+
+def test_gemini_503_unavailable_retries_with_backoff_and_traces_langfuse() -> None:
+    """503 UNAVAILABLE triggers exponential backoff + jitter and records Langfuse retry metadata."""
+    from unittest.mock import MagicMock
+    from uuid import uuid4
+
+    from src.providers.base import LLMResponse
+    from src.providers.gemini import _map_gemini_error
+    from src.providers.router import ProviderRouter
+
+    mapped = _map_gemini_error(
+        RuntimeError(
+            "503 UNAVAILABLE. {'error': {'code': 503, 'message': 'This model is currently "
+            "experiencing high demand.', 'status': 'UNAVAILABLE'}}"
+        )
+    )
+    assert isinstance(mapped, ProviderNetworkError)
+    assert mapped.retryable is True
+
+    class _FlakyProvider:
+        provider_name = "gemini"
+
+        def __init__(self) -> None:
+            self.calls = 0
+
+        def generate(self, request: LLMRequest) -> LLMResponse:
+            self.calls += 1
+            if self.calls < 3:
+                raise mapped
+            return LLMResponse(provider="gemini", model="gemini-2.5-flash", content="ok")
+
+    sleeps: list[float] = []
+    lf_gen = MagicMock()
+    lf_client = MagicMock()
+    lf_client.start_as_current_observation.return_value.__enter__.return_value = lf_gen
+
+    router = ProviderRouter(
+        providers={"gemini": _FlakyProvider()},
+        max_retries=3,
+        retry_backoff_seconds=1.0,
+        sleep_fn=sleeps.append,
+        langfuse_client=lf_client,
+    )
+    resp = router.invoke("writer", LLMRequest(user_prompt="Draft"), run_id=uuid4())
+    assert resp.content == "ok"
+    assert len(sleeps) == 2
+    assert 0.75 <= sleeps[0] <= 1.25
+    assert 1.5 <= sleeps[1] <= 2.5
+
+    update_kwargs = lf_gen.update.call_args.kwargs
+    assert update_kwargs["metadata"]["retry_count"] == 2
+    assert len(update_kwargs["metadata"]["retry_events"]) == 2
+    assert update_kwargs["metadata"]["retry_events"][0]["status_code"] == 503
+
+
+def test_router_503_exhausted_records_http_status_in_langfuse() -> None:
+    """Exhausted 503 retries record ERROR level, http_status=503, and retry_events in Langfuse."""
+    from unittest.mock import MagicMock
+    from uuid import uuid4
+
+    from src.providers.base import LLMResponse
+    from src.providers.router import ProviderRouter
+
+    class _Always503:
+        provider_name = "gemini"
+
+        def generate(self, request: LLMRequest) -> LLMResponse:
+            raise ProviderNetworkError("503 UNAVAILABLE", provider="gemini")
+
+    lf_gen = MagicMock()
+    lf_client = MagicMock()
+    lf_client.start_as_current_observation.return_value.__enter__.return_value = lf_gen
+
+    router = ProviderRouter(
+        providers={"gemini": _Always503()},
+        max_retries=2,
+        retry_backoff_seconds=0.1,
+        sleep_fn=lambda _s: None,
+        langfuse_client=lf_client,
+    )
+    with pytest.raises(ProviderNetworkError):
+        router.invoke("writer", LLMRequest(user_prompt="Draft"), run_id=uuid4())
+
+    err_kwargs = lf_gen.update.call_args.kwargs
+    assert err_kwargs["level"] == "ERROR"
+    assert err_kwargs["status_message"] == "ProviderNetworkError (503)"
+    assert err_kwargs["metadata"]["http_status"] == 503
+    assert len(err_kwargs["metadata"]["retry_events"]) == 2

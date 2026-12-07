@@ -76,6 +76,7 @@ def render_research_estimation_section(
                         session_factory=session_scope,
                         settings=settings,
                         run_writer_after_join=True,
+                        run_compliance_after_writer=True,
                     )
                     st.success("Research and estimation completed.")
                     st.rerun()

@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import random
+import re
 import time
 from collections.abc import Callable, Mapping
 from decimal import Decimal
@@ -72,6 +74,14 @@ DEFAULT_AGENT_ROUTES: dict[str, AgentRoute] = {
 }
 
 
+_HTTP_STATUS_RE = re.compile(r"\b(429|500|502|503|504)\b")
+
+
+def _extract_http_status(message: str) -> int | None:
+    match = _HTTP_STATUS_RE.search(message)
+    return int(match.group(1)) if match else None
+
+
 class ProviderRouter:
     """Central router for agent-to-provider selection, retries, fallback, and cost recording."""
 
@@ -81,8 +91,8 @@ class ProviderRouter:
         providers: Mapping[ProviderName, LLMProvider],
         routes: Mapping[str, AgentRoute] | None = None,
         pricing: Mapping[tuple[str, str], ModelPricing] | None = None,
-        max_retries: int = 2,
-        retry_backoff_seconds: float = 0.5,
+        max_retries: int = 3,
+        retry_backoff_seconds: float = 1.0,
         enable_fallback: bool = False,
         budget_usd: Decimal = DEFAULT_RUN_BUDGET_USD,
         max_steps: int | None = 40,
@@ -109,7 +119,7 @@ class ProviderRouter:
         *,
         routes: Mapping[str, AgentRoute] | None = None,
         enable_fallback: bool = False,
-        max_retries: int = 2,
+        max_retries: int = 3,
         budget_usd: Decimal | None = None,
         max_steps: int | None = None,
         langfuse_client: Any = None,
@@ -198,6 +208,8 @@ class ProviderRouter:
             )
 
         attempts = 0
+        retry_events: list[dict[str, Any]] = []
+        fallback_used = False
         lf_client = self._langfuse_client if run_id is not None else None
         with observe_llm_generation(
             lf_client,
@@ -208,7 +220,9 @@ class ProviderRouter:
             provider=route.provider,
         ) as lf_gen:
             try:
-                response, attempts = self._execute_with_retries(route.provider, primary_request)
+                response, attempts = self._execute_with_retries(
+                    route.provider, primary_request, retry_events=retry_events
+                )
             except ProviderError as exc:
                 if (
                     exc.retryable
@@ -220,9 +234,10 @@ class ProviderRouter:
                     fallback_request = request.model_copy(update={"model": route.fallback_model})
                     try:
                         response, fb_attempts = self._execute_with_retries(
-                            route.fallback_provider, fallback_request
+                            route.fallback_provider, fallback_request, retry_events=retry_events
                         )
                         attempts = primary_attempts + fb_attempts
+                        fallback_used = True
                     except ProviderError as fb_exc:
                         total_attempts = primary_attempts + (
                             1 + (self._max_retries if fb_exc.retryable else 0)
@@ -232,6 +247,9 @@ class ProviderRouter:
                             fb_exc,
                             attempts=total_attempts,
                             provider=route.fallback_provider,
+                            retry_events=retry_events,
+                            fallback_attempted=True,
+                            primary_error_type=type(exc).__name__,
                         )
                         failure_cost = (
                             reserved_cost
@@ -258,6 +276,8 @@ class ProviderRouter:
                         exc,
                         attempts=total_attempts,
                         provider=route.provider,
+                        retry_events=retry_events,
+                        fallback_attempted=False,
                     )
                     failure_cost = (
                         reserved_cost if isinstance(exc, ProviderTimeoutError) else Decimal("0")
@@ -291,18 +311,22 @@ class ProviderRouter:
                     usage_details["output"] = response.usage.output_tokens
                 if response.usage.total_tokens is not None:
                     usage_details["total"] = response.usage.total_tokens
+                gen_meta: dict[str, Any] = {
+                    "status": "completed",
+                    "cost_status": cost_status,
+                    "provider": response.provider,
+                    "duration_ms": response.duration_ms,
+                    "attempt_number": attempts,
+                    "retry_count": max(0, attempts - 1),
+                    "fallback_used": fallback_used,
+                }
+                if retry_events:
+                    gen_meta["retry_events"] = retry_events
                 lf_gen.update(
                     model=response.model,
                     usage_details=usage_details or None,
                     cost_details={"total": float(cost_usd)},
-                    metadata={
-                        "status": "completed",
-                        "cost_status": cost_status,
-                        "provider": response.provider,
-                        "duration_ms": response.duration_ms,
-                        "attempt_number": attempts,
-                        "retry_count": max(0, attempts - 1),
-                    },
+                    metadata=gen_meta,
                 )
 
         if session is not None and run_id is not None and effective_key:
@@ -341,8 +365,10 @@ class ProviderRouter:
         self,
         provider_name: ProviderName,
         request: LLMRequest,
+        *,
+        retry_events: list[dict[str, Any]] | None = None,
     ) -> tuple[LLMResponse, int]:
-        """Call provider with bounded retries on transient errors only."""
+        """Call provider with exponential backoff + jitter on transient errors."""
         provider = self._providers.get(provider_name)
         if provider is None:
             raise ValueError(f"Provider '{provider_name}' is not registered.")
@@ -357,8 +383,21 @@ class ProviderRouter:
             except ProviderError as exc:
                 if not exc.retryable or attempts > self._max_retries:
                     raise
+                delay = 0.0
                 if self._retry_backoff_seconds > 0:
-                    self._sleep_fn(self._retry_backoff_seconds * attempts)
+                    exp_delay = self._retry_backoff_seconds * (2 ** (attempts - 1))
+                    delay = min(16.0, exp_delay * random.uniform(0.75, 1.25))
+                    self._sleep_fn(delay)
+                if retry_events is not None:
+                    retry_events.append(
+                        {
+                            "provider": provider_name,
+                            "attempt": attempts,
+                            "error_type": type(exc).__name__,
+                            "status_code": _extract_http_status(str(exc)),
+                            "delay_seconds": round(delay, 2),
+                        }
+                    )
 
     @staticmethod
     def _update_lf_generation_error(
@@ -367,18 +406,34 @@ class ProviderRouter:
         *,
         attempts: int,
         provider: str,
+        retry_events: list[dict[str, Any]] | None = None,
+        fallback_attempted: bool = False,
+        primary_error_type: str | None = None,
     ) -> None:
         if lf_gen is None:
             return
+        status_code = _extract_http_status(str(exc))
+        sanitized_summary = redact_string(str(exc))[:300]
+        meta: dict[str, Any] = {
+            "status": "failed",
+            "error_type": type(exc).__name__,
+            "retryable": getattr(exc, "retryable", False),
+            "attempt_number": attempts,
+            "provider": provider,
+            "fallback_attempted": fallback_attempted,
+            "error_summary": sanitized_summary,
+        }
+        if status_code is not None:
+            meta["http_status"] = status_code
+        if primary_error_type:
+            meta["primary_error_type"] = primary_error_type
+        if retry_events:
+            meta["retry_events"] = retry_events
+        status_msg = f"{type(exc).__name__} ({status_code})" if status_code else type(exc).__name__
         lf_gen.update(
             level="ERROR",
-            status_message=type(exc).__name__,
-            metadata={
-                "status": "failed",
-                "error_type": type(exc).__name__,
-                "attempt_number": attempts,
-                "provider": provider,
-            },
+            status_message=status_msg,
+            metadata=meta,
         )
 
     @staticmethod
