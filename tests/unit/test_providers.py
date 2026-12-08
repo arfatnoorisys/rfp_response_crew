@@ -336,3 +336,77 @@ def test_router_503_exhausted_records_http_status_in_langfuse() -> None:
     assert err_kwargs["status_message"] == "ProviderNetworkError (503)"
     assert err_kwargs["metadata"]["http_status"] == 503
     assert len(err_kwargs["metadata"]["retry_events"]) == 2
+
+
+def test_cloudflare_strips_json_fences_and_treats_3036_as_non_retryable() -> None:
+    """CloudflareProvider strips markdown fences on JSON output and fails fast on quota 3036."""
+    from pydantic import BaseModel
+
+    class _Out(BaseModel):
+        answer: str
+
+    def fenced_handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            200,
+            json={
+                "choices": [{"message": {"content": '```json\n{"answer": "ok"}\n```'}}],
+                "usage": {"prompt_tokens": 5, "completion_tokens": 3, "total_tokens": 8},
+            },
+        )
+
+    cf = CloudflareProvider(
+        api_token="cf-token",
+        account_id="acct-123",
+        http_client=_mock_cf_client(fenced_handler),
+    )
+    res = cf.generate(LLMRequest(user_prompt="Hi", response_schema=_Out))
+    assert isinstance(res.structured_output, _Out)
+    assert res.structured_output.answer == "ok"
+
+    def quota_handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            429,
+            text='{"error": {"code": 3036, "message": "daily free allocation of 10,000 neurons"}}',
+        )
+
+    cf_quota = CloudflareProvider(
+        api_token="cf-token",
+        account_id="acct-123",
+        http_client=_mock_cf_client(quota_handler),
+    )
+    with pytest.raises(ProviderResponseError) as exc_info:
+        cf_quota.generate(LLMRequest(user_prompt="Hi"))
+    assert exc_info.value.retryable is False
+
+
+def test_from_settings_enables_cloudflare_fallback_only_when_configured() -> None:
+    """ProviderRouter.from_settings gates Cloudflare fallback on flag + credentials."""
+    from src.config import Settings
+    from src.providers.router import ProviderRouter
+
+    s_disabled = Settings(
+        _env_file=None,
+        google_api_key="g-key",
+        cloudflare_api_token="cf-tok",
+        cloudflare_account_id="acct-1",
+        enable_cloudflare_fallback=False,
+    )
+    assert ProviderRouter.from_settings(s_disabled)._enable_fallback is False
+
+    s_missing_creds = Settings(
+        _env_file=None,
+        google_api_key="g-key",
+        enable_cloudflare_fallback=True,
+    )
+    assert ProviderRouter.from_settings(s_missing_creds)._enable_fallback is False
+
+    s_enabled = Settings(
+        _env_file=None,
+        google_api_key="g-key",
+        cloudflare_api_token="cf-tok",
+        cloudflare_account_id="acct-1",
+        enable_cloudflare_fallback=True,
+    )
+    router = ProviderRouter.from_settings(s_enabled)
+    assert router._enable_fallback is True
+    assert router.get_route("requirements_analyst").fallback_provider == "cloudflare"

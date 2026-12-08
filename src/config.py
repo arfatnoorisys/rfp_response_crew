@@ -27,6 +27,7 @@ class Settings(BaseSettings):
     google_api_key: SecretStr | None = Field(default=None)
     cloudflare_api_token: SecretStr | None = Field(default=None)
     cloudflare_account_id: str | None = Field(default=None)
+    enable_cloudflare_fallback: bool = Field(default=False)
 
     # Database
     database_url: SecretStr | None = Field(default=None)
