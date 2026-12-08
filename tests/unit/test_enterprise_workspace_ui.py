@@ -567,3 +567,11 @@ def test_format_ui_error_sanitizes_provider_503_and_429() -> None:
     msg_429 = format_ui_error(err_429)
     assert "HTTP 429" in msg_429
     assert "rate-limited" in msg_429
+
+    err_8s2b = RuntimeError(
+        "Can't reconnect until invalid transaction is rolled back. "
+        "(Background on this error at: https://sqlalche.me/e/21/8s2b)"
+    )
+    msg_8s2b = format_ui_error(err_8s2b)
+    assert "rolled back" in msg_8s2b
+    assert "8s2b" not in msg_8s2b

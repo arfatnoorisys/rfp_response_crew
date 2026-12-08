@@ -241,6 +241,8 @@ def format_ui_error(exc: Exception) -> str:
         )
     if isinstance(exc, OperationalError) or "getaddrinfo" in lower or "connection" in lower:
         return "Could not connect to the database. Verify `DATABASE_URL` and network access."
+    if "invalid transaction is rolled back" in lower or "8s2b" in lower:
+        return "The database transaction was interrupted and rolled back. Please try again."
     if "nosuchbucket" in lower:
         return (
             "S3 bucket does not exist. Create the configured bucket or check "

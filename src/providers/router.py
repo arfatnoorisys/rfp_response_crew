@@ -30,7 +30,7 @@ from src.providers.base import (
     ProviderTimeoutError,
     TokenUsage,
 )
-from src.providers.cloudflare import CloudflareProvider
+from src.providers.cloudflare import DEFAULT_CLOUDFLARE_MODEL, CloudflareProvider
 from src.providers.cost_tracker import (
     DEFAULT_MODEL_PRICING,
     DEFAULT_RUN_BUDGET_USD,
@@ -66,11 +66,36 @@ class AgentRoute(BaseModel):
 # Initial Phase 3 provider assignments. Supervisor is deterministic Python (no LLM).
 DEFAULT_AGENT_ROUTES: dict[str, AgentRoute] = {
     "supervisor": AgentRoute(provider=None, model=None),
-    "requirements_analyst": AgentRoute(provider="gemini", model="gemini-2.5-flash"),
-    "researcher": AgentRoute(provider="gemini", model="gemini-2.5-flash"),
-    "estimator": AgentRoute(provider="gemini", model="gemini-2.5-flash"),
-    "writer": AgentRoute(provider="gemini", model="gemini-2.5-flash"),
-    "compliance_reviewer": AgentRoute(provider="gemini", model="gemini-2.5-flash"),
+    "requirements_analyst": AgentRoute(
+        provider="gemini",
+        model="gemini-2.5-flash",
+        fallback_provider="cloudflare",
+        fallback_model=DEFAULT_CLOUDFLARE_MODEL,
+    ),
+    "researcher": AgentRoute(
+        provider="gemini",
+        model="gemini-2.5-flash",
+        fallback_provider="cloudflare",
+        fallback_model=DEFAULT_CLOUDFLARE_MODEL,
+    ),
+    "estimator": AgentRoute(
+        provider="gemini",
+        model="gemini-2.5-flash",
+        fallback_provider="cloudflare",
+        fallback_model=DEFAULT_CLOUDFLARE_MODEL,
+    ),
+    "writer": AgentRoute(
+        provider="gemini",
+        model="gemini-2.5-flash",
+        fallback_provider="cloudflare",
+        fallback_model=DEFAULT_CLOUDFLARE_MODEL,
+    ),
+    "compliance_reviewer": AgentRoute(
+        provider="gemini",
+        model="gemini-2.5-flash",
+        fallback_provider="cloudflare",
+        fallback_model=DEFAULT_CLOUDFLARE_MODEL,
+    ),
 }
 
 
@@ -118,7 +143,7 @@ class ProviderRouter:
         settings: Settings,
         *,
         routes: Mapping[str, AgentRoute] | None = None,
-        enable_fallback: bool = False,
+        enable_fallback: bool | None = None,
         max_retries: int = 3,
         budget_usd: Decimal | None = None,
         max_steps: int | None = None,
@@ -130,6 +155,13 @@ class ProviderRouter:
             settings.cloudflare_api_token.get_secret_value()
             if settings.cloudflare_api_token
             else None
+        )
+        resolved_fallback = (
+            enable_fallback
+            if enable_fallback is not None
+            else bool(
+                settings.enable_cloudflare_fallback and cf_token and settings.cloudflare_account_id
+            )
         )
         resolved_langfuse = (
             langfuse_client if langfuse_client is not None else get_langfuse_client(settings)
@@ -143,7 +175,7 @@ class ProviderRouter:
                 ),
             },
             routes=routes,
-            enable_fallback=enable_fallback,
+            enable_fallback=resolved_fallback,
             max_retries=max_retries,
             budget_usd=budget_usd if budget_usd is not None else settings.max_run_budget_usd,
             max_steps=max_steps if max_steps is not None else settings.max_run_steps,

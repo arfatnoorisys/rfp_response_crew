@@ -226,6 +226,79 @@ def update_run_requirements(
     return run.requirements_version, True
 
 
+def revise_approved_requirements(
+    session: Session,
+    *,
+    run_id: UUID,
+    edits: list[RequirementEdit],
+    actor: str | None,
+    confirm_invalidation: bool = False,
+) -> tuple[int, bool]:
+    """Create a new matrix revision after Checkpoint 1 approval and invalidate downstream state.
+
+    Preserves previous ProposalDraft, ComplianceReview, ProposalApproval, and ProposalExport
+    history rows while clearing active downstream execution flags so the run resumes from
+    Checkpoint 1.
+    """
+    if not confirm_invalidation:
+        raise ApprovalValidationError(
+            "Explicit confirmation is required to revise an approved requirements matrix."
+        )
+    new_ver, changed = update_run_requirements(
+        session,
+        run_id=run_id,
+        edits=edits,
+        actor=actor,
+    )
+    if not changed:
+        return new_ver, False
+
+    run = session.execute(
+        select(Run).where(Run.id == run_id).with_for_update()
+    ).scalar_one_or_none()
+    if run is None:
+        raise ApprovalValidationError(f"Run {run_id} was not found.")
+
+    # Reset active run execution state back to Checkpoint 1 pending; historical table rows remain.
+    run.status = "awaiting_approval"
+    run.current_step = "checkpoint_1_pending"
+    run.completed_at = None
+    run.research_status = "pending"
+    run.research_result = None
+    run.research_error = None
+    run.estimation_status = "pending"
+    run.estimation_result = None
+    run.estimation_error = None
+    run.parallel_execution_status = "pending"
+    run.writer_status = "pending"
+    run.proposal_draft = None
+    run.writer_error = None
+    run.review_status = "pending"
+    run.compliance_review = None
+    run.review_error = None
+    run.review_cycles = 0
+
+    existing_approval = get_checkpoint_1_approval(session, run_id)
+    if existing_approval is not None:
+        existing_approval.status = "pending"
+        existing_approval.approved_by = None
+        existing_approval.approved_at = None
+        existing_approval.requirements_version = None
+        existing_approval.comments = (
+            f"Matrix revised to v{new_ver} by {actor or 'reviewer'}; re-approval required."
+        )
+
+    from src.services.proposal_approval_service import invalidate_proposal_approvals
+
+    invalidate_proposal_approvals(
+        session,
+        run_id=run_id,
+        reason=f"Requirements matrix revised to v{new_ver}; downstream approvals invalidated.",
+    )
+    session.flush()
+    return new_ver, True
+
+
 def _upsert_checkpoint_1_approval(
     session: Session,
     *,

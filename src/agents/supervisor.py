@@ -902,10 +902,6 @@ def run_phase5_analysis(
             graph.invoke(_initial_graph_state(run, tender, language_hint), config)
     except Exception as exc:
         _LOGGER.warning("Phase 6 run %s failed with %s", run.id, type(exc).__name__)
-        run.status = "failed"
-        run.error_message = _sanitize_run_error(exc)
-        run.completed_at = datetime.now(UTC)
-        session.flush()
         record_checkpoint_event(
             lf_client,
             run_id=run.id,
@@ -915,6 +911,24 @@ def run_phase5_analysis(
             metadata={"workflow_stage": "requirements_analyst", "error_type": type(exc).__name__},
         )
         flush_langfuse(lf_client)
+        try:
+            if not session.is_active:
+                session.rollback()
+            run_row = session.get(Run, run.id) or run
+            run_row.status = "failed"
+            run_row.error_message = _sanitize_run_error(exc)
+            run_row.completed_at = datetime.now(UTC)
+            session.flush()
+        except Exception:
+            _LOGGER.warning(
+                "Could not persist failed status for run %s after %s; rolling back session.",
+                run.id,
+                type(exc).__name__,
+            )
+            try:
+                session.rollback()
+            except Exception:
+                pass
         raise
 
     persisted_after = load_analysis_result(session, run.id)

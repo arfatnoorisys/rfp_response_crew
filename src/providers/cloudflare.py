@@ -26,6 +26,14 @@ _CLOUDFLARE_API_BASE = "https://api.cloudflare.com/client/v4/accounts"
 _ACCOUNT_ID_RE = re.compile(r"^[a-zA-Z0-9_-]+$")
 
 
+_CODE_FENCE_RE = re.compile(r"^\s*```(?:json)?\s*(.*?)\s*```\s*$", re.DOTALL)
+
+
+def _strip_json_fences(text: str) -> str:
+    match = _CODE_FENCE_RE.match(text)
+    return match.group(1) if match else text
+
+
 class CloudflareProvider:
     """Cloudflare Workers AI adapter implementing the common LLMProvider protocol."""
 
@@ -109,6 +117,16 @@ class CloudflareProvider:
         if response.status_code in (401, 403):
             raise ProviderAuthError("Cloudflare authentication failed.", provider="cloudflare")
         if response.status_code == 429:
+            body_lower = response.text.lower()
+            if (
+                "3036" in body_lower
+                or "daily free allocation" in body_lower
+                or "10,000 neurons" in body_lower
+            ):
+                raise ProviderResponseError(
+                    "Cloudflare Workers AI daily free neuron quota exceeded (code 3036).",
+                    provider="cloudflare",
+                )
             raise ProviderRateLimitError("Cloudflare rate limit exceeded.", provider="cloudflare")
         if response.status_code >= 500:
             raise ProviderNetworkError(
@@ -137,7 +155,9 @@ class CloudflareProvider:
         structured_output = None
         if request.response_schema is not None:
             try:
-                structured_output = request.response_schema.model_validate_json(content)
+                structured_output = request.response_schema.model_validate_json(
+                    _strip_json_fences(content)
+                )
             except (ValidationError, ValueError) as exc:
                 raise ProviderResponseError(
                     f"Cloudflare failed to produce valid {request.response_schema.__name__}: {exc}",

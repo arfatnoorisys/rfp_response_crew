@@ -2,9 +2,10 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import datetime
-from typing import Literal
+from typing import TYPE_CHECKING, Literal
 
 import streamlit as st
 
@@ -12,7 +13,18 @@ from src.agents.supervisor import NodeExecutionSnapshot, NodeStatus, WorkflowSna
 from src.ui.components.cards import render_info_card
 from src.ui.context import format_language
 
+if TYPE_CHECKING:
+    from src.ui.workflow_navigation import WorkflowNavigationState
+
 StageState = Literal["completed", "current", "waiting", "failed", "rejected"]
+DetailStageState = Literal[
+    "completed",
+    "running",
+    "awaiting_approval",
+    "failed",
+    "blocked",
+    "not_started",
+]
 
 
 @dataclass(frozen=True, slots=True)
@@ -27,6 +39,7 @@ class WorkflowStageItem:
     icon: str
     badge_color: str
     sub_items: tuple[tuple[str, str], ...] = ()
+    detail_state: DetailStageState = "not_started"
 
 
 @dataclass(frozen=True, slots=True)
@@ -70,8 +83,35 @@ def _stage(
     state: StageState,
     *,
     sub_items: tuple[tuple[str, str], ...] = (),
+    is_approval_gate: bool = False,
+    is_blocked: bool = False,
 ) -> WorkflowStageItem:
     label, icon, color = _STATE_META[state]
+    if state == "completed":
+        detail_state: DetailStageState = "completed"
+    elif state == "failed":
+        detail_state = "failed"
+    elif state == "rejected":
+        detail_state = "blocked"
+    elif state == "current":
+        if is_approval_gate:
+            detail_state = "awaiting_approval"
+            label = "Awaiting approval"
+            icon = ":material/pending_actions:"
+            color = "orange"
+        else:
+            detail_state = "running"
+            label = "Running"
+            icon = ":material/sync:"
+            color = "blue"
+    elif is_blocked:
+        detail_state = "blocked"
+        label = "Blocked"
+        icon = ":material/block:"
+        color = "gray"
+    else:
+        detail_state = "not_started"
+        label = "Not started"
     return WorkflowStageItem(
         order=order,
         title=title,
@@ -81,6 +121,7 @@ def _stage(
         icon=icon,
         badge_color=color,
         sub_items=sub_items,
+        detail_state=detail_state,
     )
 
 
@@ -228,24 +269,50 @@ def build_six_stage_progress(snapshot: WorkflowSnapshot) -> WorkspaceProgress:
         s6 = "waiting"
         cp2_sub_items = ()
 
+    cp1_blocked = snapshot.run_status == "rejected" or s1 == "failed"
+    cp2_blocked = (
+        cp1_blocked or s2 == "rejected" or s3 == "failed" or s4 == "failed" or s5 == "failed"
+    )
     stages = (
         _stage(1, "Requirements Analysis", "requirements", s1),
-        _stage(2, "Requirements Approval", "checkpoint_1", s2),
+        _stage(
+            2,
+            "Requirements Approval",
+            "checkpoint_1",
+            s2,
+            is_approval_gate=True,
+            is_blocked=s1 == "failed",
+        ),
         _stage(
             3,
             "Research & Estimation",
             "research_estimation",
             s3,
             sub_items=research_sub_items,
+            is_blocked=cp1_blocked or s2 == "rejected",
         ),
-        _stage(4, "Proposal Draft", "proposal_draft", s4),
-        _stage(5, "Compliance Review", "compliance_review", s5),
+        _stage(
+            4,
+            "Proposal Draft",
+            "proposal_draft",
+            s4,
+            is_blocked=cp1_blocked or s2 == "rejected" or s3 == "failed",
+        ),
+        _stage(
+            5,
+            "Compliance Review",
+            "compliance_review",
+            s5,
+            is_blocked=cp1_blocked or s2 == "rejected" or s3 == "failed" or s4 == "failed",
+        ),
         _stage(
             6,
             "Final Approval & Document Delivery",
             "checkpoint_2_export",
             s6,
             sub_items=cp2_sub_items,
+            is_approval_gate=step != "checkpoint_2_approved",
+            is_blocked=cp2_blocked,
         ),
     )
 
@@ -425,3 +492,120 @@ def render_status_and_progress(snapshot: WorkflowSnapshot) -> WorkspaceProgress:
         _render_execution_details(snapshot)
 
     return progress
+
+
+_SHORT_STAGE_LABELS: dict[str, str] = {
+    "requirements": "1 Requirements",
+    "checkpoint_1": "2 Approval",
+    "research_estimation": "3 Research & Est.",
+    "proposal_draft": "4 Proposal Draft",
+    "compliance_review": "5 Review",
+    "checkpoint_2_export": "6 Final Approval",
+}
+
+
+def render_stage_navigator(
+    nav_state: WorkflowNavigationState,
+    progress: WorkspaceProgress | None,
+    *,
+    run_key: str,
+    on_navigate: Callable[[str], None],
+    has_unsaved_edits: bool = False,
+) -> None:
+    """Render the compact 6-stage navigator with Back/Next controls."""
+    accessible = set(nav_state.accessible_stages)
+    stages = progress.stages if progress is not None else ()
+
+    with st.container(border=True):
+        cols = st.columns(
+            [0.85, 1.35, 1.15, 1.55, 1.35, 1.05, 1.35, 0.85],
+            vertical_alignment="center",
+        )
+        with cols[0]:
+            if st.button(
+                "Back",
+                icon=":material/arrow_back:",
+                disabled=(not nav_state.can_go_back) or has_unsaved_edits,
+                key=f"ws_nav_back_{run_key}_{nav_state.viewing_stage}",
+                width="stretch",
+            ):
+                if nav_state.back_stage:
+                    on_navigate(nav_state.back_stage)
+
+        if stages:
+            for idx, stg in enumerate(stages):
+                is_viewing = stg.section_key == nav_state.viewing_stage
+                is_accessible = stg.section_key in accessible
+                short_label = _SHORT_STAGE_LABELS.get(stg.section_key, f"{stg.order} {stg.title}")
+                with cols[idx + 1]:
+                    if st.button(
+                        short_label,
+                        icon=stg.icon,
+                        type="primary" if is_viewing else "secondary",
+                        disabled=(not is_accessible) or (has_unsaved_edits and not is_viewing),
+                        help=f"{stg.title}: {stg.state_label}",
+                        key=f"ws_nav_stg_{run_key}_{stg.section_key}",
+                        width="stretch",
+                    ):
+                        on_navigate(stg.section_key)
+        else:
+            for idx, (sec_key, short_label) in enumerate(_SHORT_STAGE_LABELS.items()):
+                is_viewing = sec_key == nav_state.viewing_stage
+                is_accessible = sec_key in accessible
+                with cols[idx + 1]:
+                    if st.button(
+                        short_label,
+                        icon=":material/radio_button_checked:"
+                        if is_viewing
+                        else ":material/radio_button_unchecked:",
+                        type="primary" if is_viewing else "secondary",
+                        disabled=not is_accessible,
+                        key=f"ws_nav_stg_{run_key}_{sec_key}",
+                        width="stretch",
+                    ):
+                        on_navigate(sec_key)
+
+        with cols[7]:
+            if st.button(
+                "Next",
+                icon=":material/arrow_forward:",
+                disabled=(not nav_state.can_go_next) or has_unsaved_edits,
+                key=f"ws_nav_next_{run_key}_{nav_state.viewing_stage}",
+                width="stretch",
+            ):
+                if nav_state.next_stage:
+                    on_navigate(nav_state.next_stage)
+
+        if has_unsaved_edits:
+            st.warning(
+                "You have unsaved compliance matrix edits. Save or discard your changes before "
+                "navigating to another stage.",
+                icon=":material/warning:",
+            )
+        elif nav_state.next_disabled_reason:
+            st.caption(f":material/info: {nav_state.next_disabled_reason}")
+
+        if nav_state.is_viewing_history and progress is not None:
+            active_item = next(
+                (s for s in progress.stages if s.section_key == nav_state.active_stage),
+                None,
+            )
+            active_label = (
+                f"Stage {active_item.order}: {active_item.title} ({active_item.state_label})"
+                if active_item
+                else nav_state.active_stage
+            )
+            hist_col, ret_col = st.columns([4, 1.4], vertical_alignment="center")
+            hist_col.info(
+                f"Viewing historical stage. Current workflow position: **{active_label}**.",
+                icon=":material/history:",
+            )
+            if ret_col.button(
+                "Return to current stage",
+                type="primary",
+                icon=":material/shortcut:",
+                disabled=has_unsaved_edits,
+                key=f"ws_nav_return_{run_key}",
+                width="stretch",
+            ):
+                on_navigate(nav_state.active_stage)
