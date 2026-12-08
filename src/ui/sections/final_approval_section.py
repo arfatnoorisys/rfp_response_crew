@@ -39,12 +39,21 @@ def render_final_approval_section(
     exports: list[ProposalExportRecord],
     snapshot: WorkflowSnapshot,
 ) -> None:
-    """Render Step 6: Final Approval & Document Delivery (Checkpoint 2 + DOCX)."""
-    st.subheader("Step 6 of 6: Final Approval & Document Delivery")
+    """Render Stage 6: Final Approval & Document Delivery (Checkpoint 2 + DOCX)."""
+    st.subheader("Stage 6 of 6: Final Approval & Document Delivery")
     st.caption(
         "Review the final proposal, compliance coverage, and commercial totals, complete "
         "approval, and download the controlled Noorisys Word (.docx) deliverable."
     )
+
+    if snapshot.run_status == "rejected" or snapshot.current_step == "checkpoint_2_rejected":
+        rej = next((a for a in approval_history if a.decision == "rejected"), cp2_approval)
+        reason = rej.comments if rej and rej.comments else "Proposal rejected at Final Approval."
+        st.error(
+            f"Rejected by `{rej.actor}`: {reason}" if rej else reason,
+            title="Proposal rejected at Final Approval",
+            icon=":material/cancel:",
+        )
 
     if draft is None or review is None:
         st.info("Complete Proposal Draft and Compliance Review before Final Approval.")

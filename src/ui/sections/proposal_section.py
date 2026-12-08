@@ -57,8 +57,8 @@ def render_proposal_section(
     draft: ProposalDraft | None,
     snapshot: WorkflowSnapshot,
 ) -> None:
-    """Render Step 4: 9-section Proposal Draft review interface."""
-    st.subheader("Step 4 of 6: Proposal Draft")
+    """Render Stage 4: 9-section Proposal Draft review interface."""
+    st.subheader("Stage 4 of 6: Proposal Draft")
     st.caption(
         "Review all nine sections of the generated proposal draft. Draft content is not "
         "approved for client issue until it passes Compliance Review and Final Approval."
@@ -69,6 +69,11 @@ def render_proposal_section(
         and snapshot.nodes["estimator"].status == "completed"
     ) or snapshot.nodes["join_research_and_estimation"].status == "completed"
     writer_node = snapshot.nodes["writer"]
+    w_dur = f"{writer_node.duration_ms} ms" if writer_node.duration_ms is not None else "—"
+    st.caption(
+        f"Writer status: `{writer_node.status}` · Duration: {w_dur} · "
+        f"Retries: {writer_node.retry_count} · Cost: `${writer_node.cost_usd:.4f}`"
+    )
 
     if not join_ready:
         st.info(
@@ -76,34 +81,25 @@ def render_proposal_section(
             "the proposal.",
             icon=":material/lock_clock:",
         )
-    else:
-        with st.container(horizontal=True):
-            if st.button(
-                "Generate Proposal Draft" if draft is None else "Resume / Verify Draft",
-                type="primary",
-                icon=":material/edit_document:",
-                key=f"ws_run_writer_{run.id}",
-            ):
-                _execute_writer_action(
-                    settings=settings,
-                    run_id=run.id,
-                    effective_actor=effective_actor,
-                    force_regenerate=False,
-                    spinner_label="Drafting 9-section proposal...",
-                )
-            if draft is not None:
-                if st.button(
-                    "Regenerate new draft version",
-                    icon=":material/refresh:",
-                    key=f"ws_regen_writer_{run.id}",
-                ):
-                    _execute_writer_action(
-                        settings=settings,
-                        run_id=run.id,
-                        effective_actor=effective_actor,
-                        force_regenerate=True,
-                        spinner_label="Generating new proposal draft version...",
-                    )
+    elif writer_node.status in {"failed", "retry_required"}:
+        if st.button(
+            "Retry Proposal Draft",
+            type="primary",
+            icon=":material/refresh:",
+            key=f"ws_run_writer_{run.id}",
+        ):
+            _execute_writer_action(
+                settings=settings,
+                run_id=run.id,
+                effective_actor=effective_actor,
+                force_regenerate=False,
+                spinner_label="Retrying 9-section proposal draft...",
+            )
+    elif draft is None:
+        st.info(
+            "Writer is generating the 9-section proposal draft automatically.",
+            icon=":material/sync:",
+        )
 
     if writer_node.error_summary:
         st.error(writer_node.error_summary, title="Drafting error")

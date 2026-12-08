@@ -22,6 +22,7 @@ from src.services.approval_service import (
     RequirementEdit,
     approve_checkpoint_1,
     reject_checkpoint_1,
+    revise_approved_requirements,
     update_run_requirements,
 )
 from src.services.retrieval import RetrievalService
@@ -110,6 +111,184 @@ def _build_edits_from_df(df: pd.DataFrame) -> list[RequirementEdit]:
     ]
 
 
+def has_unsaved_matrix_edits(run_id: Any, requirements_version: int | None) -> bool:
+    """Return True if the Stage 2 compliance matrix data_editor has unsaved cell edits."""
+    ver = requirements_version or 1
+    editor_state = st.session_state.get(f"ws_cp1_editor_{run_id}_{ver}")
+    if not isinstance(editor_state, dict):
+        return False
+    return bool(
+        editor_state.get("edited_rows")
+        or editor_state.get("added_rows")
+        or editor_state.get("deleted_rows")
+    )
+
+
+def render_requirements_analysis_section(
+    *,
+    settings: Any,
+    auth_actor: str | None,
+    tender: LibraryDocument,
+    run: Run | None,
+    reqs: list[RequirementORM],
+    analysis_result: TenderAnalysisResult | None,
+    snapshot: Any | None = None,
+) -> None:
+    """Render Stage 1 of 6: Requirements Analysis (read-only extraction & execution view)."""
+    st.subheader("Stage 1 of 6: Requirements Analysis")
+    st.caption(
+        "Extract mandatory and optional requirements from the tender PDF with verified "
+        "source page references."
+    )
+
+    if run is None:
+        st.info(
+            "No analysis has been run for this tender yet. Start extraction to build the "
+            "compliance matrix."
+        )
+        if st.button(
+            "Start Requirements Analysis",
+            type="primary",
+            icon=":material/play_arrow:",
+            key=f"ws_run_analyst_{tender.id}",
+        ):
+            try:
+                storage = S3Storage(settings)
+                router = ProviderRouter.from_settings(settings)
+                with st.spinner("Reading tender PDF and extracting requirements..."):
+                    with session_scope() as session:
+                        outcome = run_phase5_analysis(
+                            session,
+                            storage=storage,
+                            router=router,
+                            tender_document_id=tender.id,
+                            run_id=None,
+                            actor=auth_actor,
+                            settings=settings,
+                        )
+                st.query_params["run_id"] = str(outcome.run_id)
+                st.query_params["section"] = "checkpoint_1"
+                st.success("Requirements extracted successfully.")
+                st.rerun()
+            except Exception as exc:
+                st.error(f"Analysis failed: {format_ui_error(exc)}")
+        return
+
+    analyst_node = snapshot.nodes.get("requirements_analyst") if snapshot is not None else None
+    analyst_status = analyst_node.status if analyst_node is not None else run.status
+
+    if analyst_status == "running":
+        st.info(
+            "Requirements Analyst is currently reading the tender and extracting requirements.",
+            icon=":material/sync:",
+        )
+    elif analyst_status == "failed" and not reqs:
+        st.error(
+            (analyst_node.error_summary if analyst_node else None)
+            or run.error_message
+            or "Requirements analysis failed.",
+            title="Analysis failed",
+            icon=":material/error:",
+        )
+        if st.button(
+            "Retry Requirements Analysis",
+            type="primary",
+            icon=":material/refresh:",
+            key=f"ws_rerun_analyst_s1_{run.id}",
+        ):
+            try:
+                storage = S3Storage(settings)
+                router = ProviderRouter.from_settings(settings)
+                with st.spinner("Retrying Requirements Analyst..."):
+                    with session_scope() as session:
+                        run_phase5_analysis(
+                            session,
+                            storage=storage,
+                            router=router,
+                            tender_document_id=tender.id,
+                            run_id=run.id,
+                            actor=auth_actor,
+                            settings=settings,
+                        )
+                st.rerun()
+            except Exception as exc:
+                st.error(f"Analysis failed: {format_ui_error(exc)}")
+        return
+    elif reqs:
+        st.success(
+            f"Extracted {len(reqs)} requirement(s) across "
+            f"{len({r.source_page for r in reqs})} source page(s). "
+            "Proceed to Stage 2 (Requirements Approval) to review and approve the matrix.",
+            title="Requirements analysis complete",
+            icon=":material/check_circle:",
+        )
+
+    summary = summarize_requirements(reqs)
+    pages_covered = sorted({r.source_page for r in reqs})
+    with st.grid(5, min_column_width=130):
+        st.metric("Analyst status", analyst_status.replace("_", " ").capitalize(), border=True)
+        st.metric("Extracted total", summary.total, border=True)
+        st.metric("Must (Mandatory)", summary.must, border=True)
+        st.metric("Should (Recommended)", summary.should, border=True)
+        st.metric("Source pages", len(pages_covered), border=True)
+
+    if analyst_node is not None:
+        dur_text = f"{analyst_node.duration_ms} ms" if analyst_node.duration_ms is not None else "—"
+        st.caption(
+            f"Execution: status `{analyst_node.status}` · Duration: {dur_text} · "
+            f"Retries: {analyst_node.retry_count} · Cost: `${analyst_node.cost_usd:.4f}`"
+        )
+
+    if analysis_result is not None:
+        if analysis_result.suspicious_instructions:
+            st.warning(
+                f"Detected and ignored {len(analysis_result.suspicious_instructions)} "
+                "suspicious instruction(s) in tender text.",
+                icon=":material/security:",
+            )
+        if analysis_result.contradictions:
+            with st.expander(
+                f"Contradictions needing clarification ({len(analysis_result.contradictions)})",
+                expanded=True,
+            ):
+                for c in analysis_result.contradictions:
+                    st.markdown(
+                        f"- **{c.requirement_id_a}** (p.{c.source_page_a}) vs "
+                        f"**{c.requirement_id_b}** (p.{c.source_page_b}): {c.explanation}"
+                    )
+        if analysis_result.extraction_warnings:
+            with st.expander(
+                f"Extraction notices ({len(analysis_result.extraction_warnings)})",
+                expanded=False,
+            ):
+                for w in analysis_result.extraction_warnings:
+                    st.caption(f"• {w}")
+
+    if reqs:
+        if pages_covered:
+            st.caption(
+                "Source pages referenced: "
+                + ", ".join(f"p.{p}" for p in pages_covered[:30])
+                + (" …" if len(pages_covered) > 30 else "")
+            )
+        rows = [
+            {
+                "ID": r.requirement_id,
+                "Priority": r.priority.upper(),
+                "Category": r.category or "General",
+                "Page": r.source_page,
+                "Description": r.text,
+            }
+            for r in reqs
+        ]
+        st.dataframe(
+            pd.DataFrame(rows),
+            width="stretch",
+            hide_index=True,
+            alt="Extracted requirements summary",
+        )
+
+
 def render_requirements_section(
     *,
     settings: Any,
@@ -121,8 +300,8 @@ def render_requirements_section(
     analysis_result: TenderAnalysisResult | None,
     approval: Approval | None,
 ) -> None:
-    """Render unified Requirements Analysis & Checkpoint 1 Review experience."""
-    st.subheader("Step 2 of 6: Review Tender Requirements")
+    """Render Stage 2 of 6: Requirements Approval (Checkpoint 1 Review) section."""
+    st.subheader("Stage 2 of 6: Requirements Approval")
     st.caption(
         "Check the requirements extracted from the tender. Correct classifications, review "
         "source pages and approve the matrix before research and estimation begin."
@@ -341,6 +520,21 @@ def render_requirements_section(
         alt="Tender requirements compliance matrix",
     )
 
+    if not is_locked and has_unsaved_matrix_edits(run.id, run.requirements_version):
+        u_col, d_col = st.columns([4, 1.2], vertical_alignment="center")
+        u_col.warning(
+            "You have unsaved compliance matrix edits. Save Changes or Discard edits before "
+            "navigating away.",
+            icon=":material/warning:",
+        )
+        if d_col.button(
+            "Discard unsaved edits",
+            key=f"ws_cp1_discard_{run.id}_{run.requirements_version}",
+            width="stretch",
+        ):
+            st.session_state.pop(f"ws_cp1_editor_{run.id}_{run.requirements_version or 1}", None)
+            st.rerun()
+
     # Focused single-requirement inspector for long descriptions & provenance
     if filtered_reqs:
         with st.expander("Inspect or edit a single requirement in full", expanded=False):
@@ -545,3 +739,58 @@ def render_requirements_section(
                         st.rerun()
                     except Exception as exc:
                         st.error(f"Rejection failed: {format_ui_error(exc)}")
+
+    elif approval is not None and approval.status == "approved" and run.status != "rejected":
+        with st.expander(
+            "Revise approved matrix (creates new revision)",
+            expanded=False,
+            icon=":material/edit_note:",
+        ):
+            st.warning(
+                "Modifying an approved requirements matrix will create a new matrix revision, "
+                "invalidate downstream outputs (research, estimation, proposal draft, compliance "
+                "review, and final approvals), and require re-approval at Checkpoint 1. "
+                "Previous versions and audit history remain preserved.",
+                icon=":material/warning:",
+            )
+            rev_df = st.data_editor(
+                editor_df,
+                key=f"ws_cp1_rev_editor_{run.id}_{run.requirements_version}",
+                hide_index=True,
+                width="stretch",
+                disabled=["Requirement ID", "Source", "Review status"],
+                alt="New revision of approved compliance matrix",
+            )
+            confirm_rev = st.checkbox(
+                "I confirm that creating a new matrix revision will invalidate downstream "
+                "outputs and require Checkpoint 1 re-approval.",
+                key=f"ws_cp1_rev_confirm_{run.id}_{run.requirements_version}",
+            )
+            if st.button(
+                "Create New Matrix Revision",
+                type="primary",
+                icon=":material/published_with_changes:",
+                disabled=(not effective_actor) or (not confirm_rev) or rev_df.empty,
+                key=f"ws_cp1_rev_submit_{run.id}",
+            ):
+                try:
+                    edits = _build_edits_from_df(rev_df)
+                    with session_scope() as session:
+                        new_ver, changed = revise_approved_requirements(
+                            session,
+                            run_id=run.id,
+                            edits=edits,
+                            actor=effective_actor,
+                            confirm_invalidation=confirm_rev,
+                        )
+                    if changed:
+                        st.query_params["section"] = "checkpoint_1"
+                        st.success(
+                            f"Created matrix revision v{new_ver}. Please review and approve "
+                            "Checkpoint 1."
+                        )
+                        st.rerun()
+                    else:
+                        st.info("No matrix changes detected.")
+                except Exception as exc:
+                    st.error(f"Could not create revision: {format_ui_error(exc)}")

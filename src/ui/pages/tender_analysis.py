@@ -27,9 +27,11 @@ from src.services.requirement_service import (
     load_analysis_result,
 )
 from src.services.retrieval import load_research_result
-from src.ui.components.action_panel import render_next_action_panel
 from src.ui.components.diagnostics_panel import render_advanced_diagnostics
-from src.ui.components.workflow_progress import render_status_and_progress
+from src.ui.components.workflow_progress import (
+    render_stage_navigator,
+    render_status_and_progress,
+)
 from src.ui.context import (
     format_language,
     get_cached_settings,
@@ -40,25 +42,16 @@ from src.ui.context import (
 from src.ui.sections.compliance_section import render_compliance_section
 from src.ui.sections.final_approval_section import render_final_approval_section
 from src.ui.sections.proposal_section import render_proposal_section
-from src.ui.sections.requirements_section import render_requirements_section
+from src.ui.sections.requirements_section import (
+    has_unsaved_matrix_edits,
+    render_requirements_analysis_section,
+    render_requirements_section,
+)
 from src.ui.sections.research_estimation_section import render_research_estimation_section
+from src.ui.workflow_navigation import STAGE_ORDER, build_navigation_state, resolve_active_stage
 
-_SECTION_KEYS: tuple[str, ...] = (
-    "requirements",
-    "checkpoint_1",
-    "research_estimation",
-    "proposal_draft",
-    "compliance_review",
-    "checkpoint_2_export",
-)
-
-_UI_SECTION_KEYS: tuple[str, ...] = (
-    "checkpoint_1",
-    "research_estimation",
-    "proposal_draft",
-    "compliance_review",
-    "checkpoint_2_export",
-)
+_SECTION_KEYS: tuple[str, ...] = STAGE_ORDER
+_UI_SECTION_KEYS: tuple[str, ...] = STAGE_ORDER
 
 
 def resolve_default_workspace_section(
@@ -68,39 +61,7 @@ def resolve_default_workspace_section(
     """Return the active workspace section from query param or authoritative workflow state."""
     if requested_section in _SECTION_KEYS:
         return str(requested_section)
-    if snapshot is None:
-        return "requirements"
-    if getattr(snapshot, "is_paused_at_checkpoint_2", False) is True or snapshot.current_step in {
-        "checkpoint_2_pending",
-        "checkpoint_2_approved",
-        "checkpoint_2_rejected",
-        "proposal_exported",
-    }:
-        return "checkpoint_2_export"
-    if snapshot.current_step in {
-        "compliance_reviewer",
-        "writer_correction_required",
-        "review_failed",
-    }:
-        return "compliance_review"
-    if snapshot.is_paused_at_checkpoint_1 or snapshot.run_status == "awaiting_approval":
-        return "checkpoint_1"
-    if snapshot.current_step in {
-        "writer",
-        "proposal_draft",
-        "phase_9_completed",
-        "writer_failed",
-        "writer_retry_required",
-    }:
-        return "proposal_draft"
-    if snapshot.current_step in {
-        "checkpoint_1_approved",
-        "parallel_research_and_estimation",
-        "phase_8_completed",
-        "parallel_retry_required",
-    }:
-        return "research_estimation"
-    return "requirements"
+    return resolve_active_stage(snapshot)
 
 
 def _parse_uuid_param(raw: Any) -> UUID | None:
@@ -110,12 +71,6 @@ def _parse_uuid_param(raw: Any) -> UUID | None:
         return UUID(str(raw).strip())
     except ValueError:
         return None
-
-
-def _normalize_ui_section(section: str) -> str:
-    if section == "requirements" or section not in _UI_SECTION_KEYS:
-        return "checkpoint_1"
-    return section
 
 
 def render_page() -> None:
@@ -232,18 +187,40 @@ def render_page() -> None:
         else:
             sel_col2.info("No analysis runs yet for this tender.")
 
+    def _navigate_to_section(target: str) -> None:
+        if target in _SECTION_KEYS:
+            st.query_params["section"] = target
+        else:
+            st.query_params.pop("section", None)
+        st.rerun()
+
     if selected_run_id is None:
-        render_requirements_section(
+        st.session_state["ws_last_run_id"] = None
+        st.query_params.pop("run_id", None)
+        st.query_params.pop("section", None)
+        no_run_nav = build_navigation_state(None, None)
+        render_stage_navigator(
+            no_run_nav,
+            None,
+            run_key=f"no_run_{tender_uuid}",
+            on_navigate=_navigate_to_section,
+        )
+        render_requirements_analysis_section(
             settings=settings,
             auth_actor=auth_actor,
-            effective_actor=effective_actor,
             tender=selected_tender,
             run=None,
             reqs=[],
             analysis_result=None,
-            approval=None,
+            snapshot=None,
         )
         return
+
+    run_changed = st.session_state.get("ws_last_run_id") != str(selected_run_id)
+    st.session_state["ws_last_run_id"] = str(selected_run_id)
+    if run_changed:
+        st.query_params.pop("section", None)
+        requested_section = None
 
     def _load_full_run_state(s: Session):
         run = get_run_for_user(s, selected_run_id, created_by=auth_actor, settings=settings)
@@ -300,26 +277,41 @@ def render_page() -> None:
     ) = bundle
 
     # 1. Compact workflow summary & collapsible execution details
-    render_status_and_progress(wf_snapshot)
+    progress = render_status_and_progress(wf_snapshot)
 
-    # 2. Resolve active stage automatically from persisted state (or explicit ?section= link)
-    active_section = _normalize_ui_section(
-        resolve_default_workspace_section(wf_snapshot, requested_section)
+    # 2. Separate UI viewing stage from authoritative workflow execution state
+    nav_state = build_navigation_state(
+        wf_snapshot,
+        progress,
+        requested_stage=str(requested_section) if requested_section else None,
+        run_changed=run_changed,
+    )
+    if st.query_params.get("section") != nav_state.viewing_stage:
+        st.query_params["section"] = nav_state.viewing_stage
+
+    unsaved_matrix = nav_state.viewing_stage == "checkpoint_1" and has_unsaved_matrix_edits(
+        run.id, run.requirements_version
+    )
+    render_stage_navigator(
+        nav_state,
+        progress,
+        run_key=str(run.id),
+        on_navigate=_navigate_to_section,
+        has_unsaved_edits=unsaved_matrix,
     )
 
-    def _navigate_to_section(target: str) -> None:
-        st.query_params["section"] = _normalize_ui_section(target)
-        st.rerun()
-
-    if requested_section is not None:
-        render_next_action_panel(
-            wf_snapshot,
-            on_navigate=_navigate_to_section,
-            current_section=active_section,
+    # 3. Render content strictly for the validated viewing stage
+    if nav_state.viewing_stage == "requirements":
+        render_requirements_analysis_section(
+            settings=settings,
+            auth_actor=auth_actor,
+            tender=selected_tender,
+            run=run,
+            reqs=reqs,
+            analysis_result=analysis_res,
+            snapshot=wf_snapshot,
         )
-
-    # 3. Active stage content only (no duplicate multi-tab stage navigation)
-    if active_section == "checkpoint_1":
+    elif nav_state.viewing_stage == "checkpoint_1":
         render_requirements_section(
             settings=settings,
             auth_actor=auth_actor,
@@ -330,7 +322,7 @@ def render_page() -> None:
             analysis_result=analysis_res,
             approval=approval,
         )
-    elif active_section == "research_estimation":
+    elif nav_state.viewing_stage == "research_estimation":
         render_research_estimation_section(
             settings=settings,
             effective_actor=effective_actor,
@@ -340,7 +332,7 @@ def render_page() -> None:
             estimate_res=estimate_res,
             snapshot=wf_snapshot,
         )
-    elif active_section == "proposal_draft":
+    elif nav_state.viewing_stage == "proposal_draft":
         render_proposal_section(
             settings=settings,
             effective_actor=effective_actor,
@@ -348,7 +340,7 @@ def render_page() -> None:
             draft=draft_res,
             snapshot=wf_snapshot,
         )
-    elif active_section == "compliance_review":
+    elif nav_state.viewing_stage == "compliance_review":
         render_compliance_section(
             settings=settings,
             effective_actor=effective_actor,
@@ -358,7 +350,7 @@ def render_page() -> None:
             review_history=review_history,
             snapshot=wf_snapshot,
         )
-    else:
+    elif nav_state.viewing_stage == "checkpoint_2_export":
         render_final_approval_section(
             settings=settings,
             effective_actor=effective_actor,

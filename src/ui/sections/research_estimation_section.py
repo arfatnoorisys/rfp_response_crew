@@ -36,8 +36,8 @@ def render_research_estimation_section(
     estimate_res: EstimateResult | None,
     snapshot: WorkflowSnapshot,
 ) -> None:
-    """Render Step 3: Research and Estimation with two clear business panels."""
-    st.subheader("Step 3 of 6: Research and Estimation")
+    """Render Stage 3: Research and Estimation with two clear business panels."""
+    st.subheader("Stage 3 of 6: Research & Estimation")
     st.caption(
         "Review past-project evidence retrieved from the Noorisys library alongside "
         "deterministic effort and pricing calculations."
@@ -48,6 +48,7 @@ def render_research_estimation_section(
     e_status = run.estimation_status or "pending"
     is_approved = approval_status == "approved" and run.status != "rejected"
     both_done = r_status == "completed" and e_status == "completed"
+    has_error = "failed" in (r_status, e_status) or "retry_required" in (r_status, e_status)
 
     if not is_approved:
         st.warning(
@@ -55,16 +56,14 @@ def render_research_estimation_section(
             title="Waiting for requirements approval",
             icon=":material/lock:",
         )
-    elif not both_done:
-        has_error = "failed" in (r_status, e_status) or "retry_required" in (r_status, e_status)
-        btn_label = "Retry incomplete stage" if has_error else "Run Research & Estimation"
+    elif has_error:
         if st.button(
-            btn_label,
+            "Retry incomplete stage",
             type="primary",
-            icon=":material/play_arrow:",
+            icon=":material/refresh:",
             key=f"ws_p8_run_btn_{run.id}",
         ):
-            with st.spinner("Retrieving supporting evidence and calculating effort estimate..."):
+            with st.spinner("Retrying incomplete research or estimation branch..."):
                 try:
                     router = ProviderRouter.from_settings(settings)
                     retrieval_svc = RetrievalService(settings=settings)
@@ -82,6 +81,11 @@ def render_research_estimation_section(
                     st.rerun()
                 except Exception as exc:
                     st.error(f"Execution failed: {format_ui_error(exc)}")
+    elif not both_done:
+        st.info(
+            "Researcher and Estimator are running automatically in parallel.",
+            icon=":material/sync:",
+        )
 
     panel_r, panel_e = st.columns(2)
 

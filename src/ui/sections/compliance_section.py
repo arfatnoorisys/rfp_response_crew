@@ -63,53 +63,56 @@ def render_compliance_section(
     review_history: list[ComplianceReview],
     snapshot: WorkflowSnapshot,
 ) -> None:
-    """Render Step 5: Compliance Review with prominent gap visibility."""
-    st.subheader("Step 5 of 6: Compliance Review")
+    """Render Stage 5: Compliance Review with prominent gap visibility."""
+    st.subheader("Stage 5 of 6: Compliance Review")
     st.caption(
         "Verify that every mandatory requirement is answered, all claims are backed by "
         "evidence, and commercial figures match the approved estimate."
     )
 
     if draft is None:
-        st.info("Generate a proposal draft first before running the compliance check.")
+        st.info("Proposal draft must complete before compliance review begins.")
         return
 
-    with st.container(horizontal=True):
-        run_review_clicked = st.button(
-            "Run compliance review",
-            type="primary",
-            icon=":material/fact_check:",
-            key=f"ws_run_review_{run.id}",
-            disabled=snapshot.run_status == "rejected",
-        )
-        force_review_clicked = st.button(
-            "Re-run compliance review",
-            icon=":material/refresh:",
-            key=f"ws_rerun_review_{run.id}",
-            disabled=snapshot.run_status == "rejected",
-        )
+    rev_node = snapshot.nodes["compliance_reviewer"]
+    st.caption(
+        f"Reviewer status: `{rev_node.status}` · Writer returns used: {run.review_cycles or 0} of 2"
+    )
 
-    if run_review_clicked or force_review_clicked:
-        try:
-            router = ProviderRouter.from_settings(settings)
-            with st.spinner("Checking proposal against requirements, evidence, and estimate..."):
-                outcome = run_phase10_compliance_review(
-                    run_id=run.id,
-                    router=router,
-                    actor=effective_actor,
-                    settings=settings,
-                    force_review=force_review_clicked,
+    if rev_node.error_summary:
+        st.error(rev_node.error_summary, title="Compliance review error")
+
+    if rev_node.status in {"failed", "retry_required"} and snapshot.run_status != "rejected":
+        if st.button(
+            "Retry Compliance Review",
+            type="primary",
+            icon=":material/refresh:",
+            key=f"ws_run_review_{run.id}",
+        ):
+            try:
+                router = ProviderRouter.from_settings(settings)
+                with st.spinner("Retrying compliance review..."):
+                    outcome = run_phase10_compliance_review(
+                        run_id=run.id,
+                        router=router,
+                        actor=effective_actor,
+                        settings=settings,
+                        force_review=False,
+                    )
+                st.success(
+                    f"Compliance review complete: {outcome.review_status.replace('_', ' ')} "
+                    f"(correction attempt {outcome.correction_cycles} of 2)."
                 )
-            st.success(
-                f"Compliance review complete: {outcome.review_status.replace('_', ' ')} "
-                f"(correction attempt {outcome.correction_cycles} of 2)."
-            )
-            st.rerun()
-        except Exception as exc:
-            st.error(f"Compliance review failed: {format_ui_error(exc)}")
+                st.rerun()
+            except Exception as exc:
+                st.error(f"Compliance review failed: {format_ui_error(exc)}")
 
     if review is None:
-        st.info("Compliance review has not been run yet for this proposal draft.")
+        if rev_node.status not in {"failed", "retry_required"}:
+            st.info(
+                "Compliance Reviewer is checking the proposal draft automatically.",
+                icon=":material/sync:",
+            )
         return
 
     active_review = review
